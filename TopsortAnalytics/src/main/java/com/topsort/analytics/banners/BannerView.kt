@@ -49,6 +49,13 @@ class BannerView @JvmOverloads constructor(
     /** Bumped by every setup(), so a load that finishes for a replaced winner is ignored. */
     private var setupGeneration = 0
 
+    /**
+     * The setup() whose creative has already loaded. Coil restarts the request every time the
+     * view is attached again, and that reload must not report the render or re-arm the
+     * impression a second time.
+     */
+    private var loadedGeneration = 0
+
     private val onLayout = ViewTreeObserver.OnGlobalLayoutListener { checkViewability() }
     private val onScroll = ViewTreeObserver.OnScrollChangedListener { checkViewability() }
 
@@ -274,7 +281,8 @@ class BannerView @JvmOverloads constructor(
         this.load(winner.url) {
             listener(
                 onSuccess = { _, _ ->
-                    if (generation == setupGeneration) {
+                    if (generation == setupGeneration && generation != loadedGeneration) {
+                        loadedGeneration = generation
                         Analytics.reportRender(
                             resolvedBidId = winner.resolvedBidId,
                             placement = placement
@@ -290,8 +298,9 @@ class BannerView @JvmOverloads constructor(
                         checkViewability()
                     }
                 },
+                // Nothing to cancel: the impression is armed only once a load succeeds, and a
+                // reload that fails after a re-attach does not undo the one already owed.
                 onError = { _: ImageRequest, error: ErrorResult ->
-                    if (generation == setupGeneration) cancelPendingImpression()
                     onErrorCallback?.invoke(error.throwable)
                 }
             )

@@ -243,4 +243,27 @@ class BannerViewViewabilityTest {
         advance(1_000)
         verifyImpressions("bid-detached", 1)
     }
+
+    /**
+     * Coil restarts the image request every time the view is attached again, so the creative
+     * loads a second time for the same setup(). That reload is not a new render, and the
+     * impression it would re-arm was already reported.
+     */
+    @Test
+    fun a_reattached_banner_reports_its_render_and_impression_once() {
+        fraction = 1f
+        setup("bid-reattached")
+        advanceTo(armedAt, 1_000)
+        verifyImpressions("bid-reattached", 1)
+
+        parent.removeView(bannerView)
+        idle()
+        parent.addView(bannerView, SIZE_PX, SIZE_PX)
+        idle()
+        layoutPass()
+        advance(5_000)
+
+        verifyRenders("bid-reattached", 1)
+        verifyImpressions("bid-reattached", 1)
+    }
 }
