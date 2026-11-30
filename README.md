@@ -363,6 +363,15 @@ lifecycleScope.launch {
 }
 ```
 
+`BannerView` reports the render once the creative has loaded, and the impression once at least
+half of the banner has been on screen for one continuous second, the IAB viewability standard. A
+creative that fails to load reports neither. Clipping by a scrolling parent or the window edge
+counts against the visible area; a sibling view or another window drawn on top does not. The area
+is measured as drawn, so a banner a carousel scales down is judged by its scaled size, and hiding
+the banner or sending the app to the background restarts the second. Each `setup()` reports its
+render and impression, and invokes `onImageLoad`, at most once, even when the view is detached and
+attached again and its creative reloads.
+
 `suspend fun runBannerAuction(config)` runs the same single-slot auction without a view. It returns
 null when there is no winner or the winner has no creative URL, and throws `AuctionError` on
 failure.
@@ -370,8 +379,8 @@ failure.
 ### Displaying a Banner You Resolved Yourself
 
 If you run the auction with your own HTTP stack, map the winner onto `BannerResponse` and let the
-view do the rest - load the creative, report the impression once the banner is on screen, report
-the click:
+view do the rest - load the creative, report the render and the impression as described above,
+report the click:
 
 ```kotlin
 val winner = BannerResponse(

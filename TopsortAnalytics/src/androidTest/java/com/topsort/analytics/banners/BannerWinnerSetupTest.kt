@@ -1,9 +1,10 @@
 package com.topsort.analytics.banners
 
-import android.content.Context
-import android.widget.FrameLayout
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import coil.Coil
 import com.topsort.analytics.Analytics
 import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.FakeAnalyticsHttpService
@@ -18,6 +19,8 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The overload that takes a winner someone else resolved.
@@ -29,8 +32,11 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class BannerWinnerSetupTest {
 
-    private lateinit var context: Context
-    private lateinit var parent: FrameLayout
+    private companion object {
+        const val BANNER_HEIGHT_PX = 200
+    }
+
+    private lateinit var scenario: ActivityScenario<BannerHostActivity>
     private lateinit var bannerView: BannerView
     private lateinit var fake: FakeAnalyticsHttpService
 
@@ -43,25 +49,31 @@ class BannerWinnerSetupTest {
 
     @Before
     fun setUp() {
-        context = InstrumentationRegistry.getInstrumentation().targetContext
         fake = EventPipelineHarness.install()
         Analytics.setup(
             EventPipelineHarness.application,
             UserIdentity.of("test-user-id"),
             EventPipelineHarness.TOKEN,
         )
-        parent = FrameLayout(context)
-        bannerView = BannerView(context, attributeSet(context))
-        // Test views have no window, so the real on-screen check is always false. These tests are
-        // about what setup() does once the banner is showing; BannerVisibilityGateTest covers the gate.
-        bannerView.isOnScreen = { true }
-        parent.addView(bannerView)
+        loadEveryCreative(EventPipelineHarness.application)
+        // Coil loads a creative only into a view attached to a window, so the banner gets a real
+        // one. The impression's timing is covered by BannerVisibilityInWindowTest.
+        scenario = ActivityScenario.launch(BannerHostActivity::class.java)
+        scenario.onActivity { activity ->
+            bannerView = BannerView(activity, attributeSet(activity))
+            activity.column.addView(bannerView, MATCH_PARENT, BANNER_HEIGHT_PX)
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
     @After
     fun tearDown() {
-        parent.removeAllViews()
-        EventPipelineHarness.uninstall()
+        try {
+            if (::scenario.isInitialized) scenario.close()
+        } finally {
+            Coil.reset()
+            EventPipelineHarness.uninstall()
+        }
     }
 
     /** A click reports against the supplied bid and hands the entity back to the caller. */
@@ -87,19 +99,17 @@ class BannerWinnerSetupTest {
     }
 
     /**
-     * The render fires immediately on setup - the winner entering this view - not gated on
-     * visibility or the image load the way the impression is.
+     * The render fires once the creative has loaded - the ad is then in the view - not gated on
+     * visibility the way the impression is.
      */
     @Test
-    fun setup_reports_a_render_immediately_for_the_supplied_bid() {
-        runBlocking(Dispatchers.Main) {
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            EventPipelineHarness.runPendingEventWork()
+    fun a_loaded_creative_reports_a_render_for_the_supplied_bid() {
+        setupAndAwaitLoad(setups = 1)
+        EventPipelineHarness.runPendingEventWork()
 
-            assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
-                .map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
-        }
+        assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
+            .map { it.resolvedBidId })
+            .containsExactly(winner.resolvedBidId)
     }
 
     /**
@@ -110,16 +120,29 @@ class BannerWinnerSetupTest {
      */
     @Test
     fun a_repeated_setup_with_the_same_winner_reports_the_render_once() {
-        runBlocking(Dispatchers.Main) {
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            EventPipelineHarness.runPendingEventWork()
+        // A setup replaced before its creative loads never reports, so only the last one does.
+        setupAndAwaitLoad(setups = 3)
+        EventPipelineHarness.runPendingEventWork()
 
-            assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
-                .map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
+        assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
+            .map { it.resolvedBidId })
+            .containsExactly(winner.resolvedBidId)
+    }
+
+    /**
+     * Calls setup() [setups] times back to back on the main thread, then waits for the creative
+     * to load. The load completes on the main looper, so it cannot run inside the same block.
+     */
+    private fun setupAndAwaitLoad(setups: Int) {
+        val loaded = CountDownLatch(1)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            bannerView.onImageLoad { loaded.countDown() }
+            repeat(setups) {
+                bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
+            }
         }
+        assertThat(loaded.await(30, TimeUnit.SECONDS)).describedAs("creative loaded").isTrue()
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
     /**
@@ -140,25 +163,22 @@ class BannerWinnerSetupTest {
     }
 
     /**
-     * Two setups before a layout pass must leave one listener, not two.
-     *
-     * Different winners on purpose: with the same bid the per-bid deduplication would mask a
-     * second report, and this is testing the view, not that guard. The first banner never
-     * reached the screen, so it is owed no impression.
+     * The creative fails to load, so it never reaches the view and there is no render to report.
      */
     @Test
-    fun a_second_setup_replaces_the_pending_impression_of_the_first() {
-        runBlocking(Dispatchers.Main) {
-            val superseded = winner.copy(resolvedBidId = "bid-that-never-reached-the-screen")
-
-            bannerView.setup(superseded, path = "/search", location = null) { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = null) { _, _ -> }
-            bannerView.viewTreeObserver.dispatchOnGlobalLayout()
-            EventPipelineHarness.runPendingEventWork()
-
-            assertThat(fake.impressionsSent.flatMap { it.impressions }.map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
+    fun a_creative_that_fails_to_load_reports_no_render() {
+        failEveryCreative(EventPipelineHarness.application)
+        val failed = CountDownLatch(1)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            bannerView.onError { failed.countDown() }
+                .setup(winner, path = "/search", location = null) { _, _ -> }
         }
+
+        assertThat(failed.await(30, TimeUnit.SECONDS)).describedAs("creative load failed").isTrue()
+        instrumentation.waitForIdleSync()
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(fake.rendersSent).isEmpty()
     }
 
     /**
