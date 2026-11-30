@@ -210,6 +210,32 @@ class EventEmitterWorkerTest {
     }
 
     @Test
+    fun doWork_401_returns_failure_and_keeps_event_without_discard() {
+        assertAuthFailureKeepsEvent(401)
+    }
+
+    @Test
+    fun doWork_403_returns_failure_and_keeps_event_without_discard() {
+        assertAuthFailureKeepsEvent(403)
+    }
+
+    @Test
+    fun doWork_after_401_sends_and_deletes_event_once_the_token_changes() {
+        val recordId = Cache.storePurchase(getTestPurchaseEvent())
+        mockService.validToken = "rotated-token"
+
+        val rejected = buildWorker(buildInputData(recordId, EventType.Purchase)).doWork()
+        assertThat(rejected).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(Cache.readPurchase(recordId)).isNotNull
+
+        Cache.setup(context, UserIdentity.of("test-user"), "rotated-token")
+        val delivered = buildWorker(buildInputData(recordId, EventType.Purchase)).doWork()
+
+        assertThat(delivered).isEqualTo(ListenableWorker.Result.success())
+        assertThat(Cache.readPurchase(recordId)).isNull()
+    }
+
+    @Test
     fun a_4xx_discard_notifies_the_listener_with_its_reason() {
         val discards = mutableListOf<Pair<DiscardReason, Int>>()
         Analytics.eventDiscardListener = EventDiscardListener { reason, count -> discards += reason to count }
@@ -332,7 +358,7 @@ class EventEmitterWorkerTest {
     fun doWork_purchase_4xx_error_returns_failure_and_deletes_event() {
         val event = getTestPurchaseEvent()
         val recordId = Cache.storePurchase(event)
-        mockService.responseCode = 401
+        mockService.responseCode = 400
 
         val inputData = buildInputData(recordId, EventType.Purchase)
         val worker = buildWorker(inputData)
@@ -510,6 +536,21 @@ class EventEmitterWorkerTest {
 
     // ==================== Helper methods ====================
 
+    private fun assertAuthFailureKeepsEvent(code: Int) {
+        val discards = mutableListOf<DiscardReason>()
+        Analytics.eventDiscardListener = EventDiscardListener { reason, _ -> discards += reason }
+        val recordId = Cache.storeImpression(getTestImpressionEvent())
+        mockService.responseCode = code
+
+        val result = buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
+
+        // failure(), not retry(): retrying resends the same token and only burns attempts.
+        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(Cache.readImpression(recordId)).isNotNull
+        assertThat(discards).isEmpty()
+        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+    }
+
     private fun buildWorker(inputData: Data, attempt: Int = 0): EventEmitterWorker {
         return TestListenableWorkerBuilder<EventEmitterWorker>(context)
             .setInputData(inputData)
@@ -531,6 +572,9 @@ class EventEmitterWorkerTest {
         var responseCode: Int = 200
         var shouldThrowException: Boolean = false
         var lastMethod: String? = null
+
+        /** When set, any other token in effect gets a 401, as the real API would answer. */
+        var validToken: String? = null
 
         override fun reportImpression(impressionEvent: ImpressionEvent): HttpResponse {
             lastMethod = "reportImpression"
@@ -566,9 +610,10 @@ class EventEmitterWorkerTest {
             if (shouldThrowException) {
                 throw RuntimeException("Mock network exception")
             }
+            val code = if (validToken != null && Cache.token != validToken) 401 else responseCode
             return HttpResponse(
-                code = responseCode,
-                message = if (responseCode in 200..299) "OK" else "Error",
+                code = code,
+                message = if (code in 200..299) "OK" else "Error",
                 body = null
             )
         }

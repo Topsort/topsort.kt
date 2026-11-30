@@ -69,6 +69,10 @@ internal class EventEmitterWorker(
                 Cache.discard(recordId, DiscardReason.PERMANENTLY_REJECTED, "$eventType")
                 Result.failure()
             }
+            // The credentials were refused, not the event. The record stays cached and the sweep
+            // run by the next setup() re-enqueues it with whatever token that call installs.
+            // Retrying now would only resend the same token and spend the attempt budget.
+            SendResult.AUTH_FAILURE -> Result.failure()
             SendResult.TRANSIENT_FAILURE -> {
                 // Past the cap the record stays cached; the sweep run by the next setup()
                 // re-enqueues it with a fresh attempt count.
@@ -144,6 +148,17 @@ internal class EventEmitterWorker(
     private fun toSendResult(code: Int, message: String, eventType: String): SendResult {
         return when {
             code in 200..299 -> SendResult.SUCCESS
+            // 401 and 403 reject the API key, not the body. The same record goes through once
+            // setup() installs a valid key, so discarding it would turn a key problem into lost
+            // billable events.
+            code == 401 || code == 403 -> {
+                Log.e(
+                    TAG,
+                    "API key rejected reporting $eventType: $code $message. " +
+                        "Event kept; check the token passed to Analytics.setup()",
+                )
+                SendResult.AUTH_FAILURE
+            }
             // 429 and 408 say nothing about the body - the API is asking for the same request
             // later. Discarding either deletes a billable event because the server was busy.
             code in 400..499 && code != 408 && code != 429 -> {
@@ -160,6 +175,7 @@ internal class EventEmitterWorker(
     private enum class SendResult {
         SUCCESS,
         PERMANENT_FAILURE,
+        AUTH_FAILURE,
         TRANSIENT_FAILURE,
     }
 

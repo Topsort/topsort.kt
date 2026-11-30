@@ -12,7 +12,11 @@ enum class DiscardReason {
     /** The cached body will not parse back into an event, so nothing can ever send it. */
     UNPARSEABLE_BODY,
 
-    /** The API rejected it with a 4xx; retrying the same body would be rejected again. */
+    /**
+     * The API rejected it with a 4xx; retrying the same body would be rejected again. A 401 or
+     * 403 is not a rejection of the event, so it never produces this reason: the event stays
+     * cached until a valid token is set up.
+     */
     PERMANENTLY_REJECTED,
 
     /** The record's event type cannot be determined, so nothing knows where to send it. */
