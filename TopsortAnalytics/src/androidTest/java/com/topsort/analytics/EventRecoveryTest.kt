@@ -84,6 +84,47 @@ class EventRecoveryTest {
     }
 
     /**
+     * A revoked key that never changes must not resend the backlog on every launch: each event
+     * would get the same 401, and the cache would keep growing meanwhile.
+     */
+    @Test
+    fun a_sweep_does_not_resend_while_the_token_is_the_one_that_got_a_401() {
+        setUpWith()
+        fake.scriptNext(401)
+        reportImpression("bid-revoked")
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(fake.impressionsSent).hasSize(1)
+
+        Analytics.setup(
+            EventPipelineHarness.application,
+            UserIdentity.of(EventPipelineHarness.OPAQUE_USER_ID),
+            EventPipelineHarness.TOKEN,
+        )
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent).hasSize(1)
+        assertThat(Cache.pendingRecords(limit = 100)).hasSize(1)
+    }
+
+    @Test
+    fun a_sweep_resends_after_setup_installs_a_different_token() {
+        setUpWith()
+        fake.scriptNext(401)
+        reportImpression("bid-rotated")
+        EventPipelineHarness.runPendingEventWork()
+
+        Analytics.setup(
+            EventPipelineHarness.application,
+            UserIdentity.of(EventPipelineHarness.OPAQUE_USER_ID),
+            "rotated-token",
+        )
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent).hasSize(2)
+        assertThat(Cache.pendingRecords(limit = 100)).isEmpty()
+    }
+
+    /**
      * setup() is documented as callable again. Enqueueing is idempotent per record, so a second
      * sweep must not hand the same event to a second worker and deliver it twice - the events API
      * does not de-duplicate on event id.

@@ -51,6 +51,11 @@ internal class EventEmitterWorker(
             eventType = EventType.entries[eventTypeOrdinal]
         }
 
+        // The API already refused this token. Sending would only get the same answer, and the
+        // record stays cached until setup() installs a different one.
+        if (Cache.isTokenRejected()) return Result.failure()
+
+        val sentWith = Cache.token
         val sendResult = try {
             sendCachedEvent() ?: return Result.success()
         } catch (e: JSONException) {
@@ -70,9 +75,13 @@ internal class EventEmitterWorker(
                 Result.failure()
             }
             // The credentials were refused, not the event. The record stays cached and the sweep
-            // run by the next setup() re-enqueues it with whatever token that call installs.
-            // Retrying now would only resend the same token and spend the attempt budget.
-            SendResult.AUTH_FAILURE -> Result.failure()
+            // run by the next setup() re-enqueues it once that call installs a different token.
+            // Remembering the refused one is what keeps a revoked key that never changes from
+            // resending the whole backlog on every launch.
+            SendResult.AUTH_FAILURE -> {
+                Cache.rejectToken(sentWith)
+                Result.failure()
+            }
             SendResult.TRANSIENT_FAILURE -> {
                 // Past the cap the record stays cached; the sweep run by the next setup()
                 // re-enqueues it with a fresh attempt count.

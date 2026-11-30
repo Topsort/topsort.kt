@@ -236,6 +236,33 @@ class EventEmitterWorkerTest {
     }
 
     @Test
+    fun doWork_does_not_resend_while_the_token_is_the_one_that_got_a_401() {
+        val first = Cache.storeImpression(getTestImpressionEvent())
+        val second = Cache.storeImpression(getTestImpressionEvent())
+        mockService.responseCode = 401
+
+        buildWorker(buildInputData(first, EventType.Impression)).doWork()
+        mockService.lastMethod = null
+        val result = buildWorker(buildInputData(second, EventType.Impression)).doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(mockService.lastMethod).isNull()
+        assertThat(Cache.readImpression(second)).isNotNull
+    }
+
+    @Test
+    fun a_rejected_token_stops_counting_once_setup_installs_a_different_token() {
+        val recordId = Cache.storeImpression(getTestImpressionEvent())
+        mockService.responseCode = 401
+        buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
+        assertThat(Cache.isTokenRejected()).isTrue()
+
+        Cache.setup(context, UserIdentity.of("test-user"), "another-token")
+
+        assertThat(Cache.isTokenRejected()).isFalse()
+    }
+
+    @Test
     fun a_4xx_discard_notifies_the_listener_with_its_reason() {
         val discards = mutableListOf<Pair<DiscardReason, Int>>()
         Analytics.eventDiscardListener = EventDiscardListener { reason, count -> discards += reason to count }

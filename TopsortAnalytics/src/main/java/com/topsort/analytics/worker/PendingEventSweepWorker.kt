@@ -65,6 +65,13 @@ internal class PendingEventSweepWorker(
         // unique name is what makes this safe. Idempotent, so it stays after the migration window.
         workManager.cancelUniqueWork(EMITTER_WORK_NAME)
 
+        // Every record would get the same 401 again. Leaving the cache unread also skips
+        // decrypting it; the sweep of the first setup() with a different token resumes delivery.
+        if (Cache.isTokenRejected()) {
+            Log.i(TAG, "Token was rejected by the events API; leaving cached events until it changes")
+            return
+        }
+
         val candidates = Cache.pendingRecords(MAX_RESEND_PER_SWEEP)
         if (candidates.isEmpty()) return
 

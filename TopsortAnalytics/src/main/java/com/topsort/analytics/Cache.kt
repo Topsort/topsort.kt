@@ -57,6 +57,14 @@ internal object Cache {
     var token: String = ""
         private set
 
+    /**
+     * The token the events API last answered 401 or 403. While [token] still equals it there is
+     * nothing to gain from sending: the same credentials get the same answer. Persisted so the
+     * sweep run by a later launch can tell "same revoked key" from "key was replaced".
+     */
+    @Volatile
+    private var rejectedToken: String? = null
+
     @Volatile
     private var opaqueUserId: String = ""
 
@@ -92,6 +100,7 @@ internal object Cache {
         migrateFromPlaintextPreferences(applicationContext)
 
         token = preferences.getString(KEY_TOKEN, "")!!
+        rejectedToken = preferences.getString(KEY_REJECTED_TOKEN, null)
         opaqueUserId = preferences.getString(KEY_SESSION_ID, "")!!
     }
 
@@ -178,6 +187,21 @@ internal object Cache {
         }
 
         return resolved.opaqueUserId
+    }
+
+    /** True while [token] is the one the events API last rejected with a 401 or 403. */
+    fun isTokenRejected(): Boolean = rejectedToken?.let { it == token } ?: false
+
+    /**
+     * Records that the events API refused [rejected]. Takes the token the request was sent with
+     * rather than reading [token], because setup() may have installed a new one while the request
+     * was in flight, and that one has not been tried. Written synchronously: this runs on a worker
+     * thread, and losing the write would make the next launch resend the same refused token.
+     */
+    @Synchronized
+    fun rejectToken(rejected: String) {
+        rejectedToken = rejected
+        preferences.edit().putString(KEY_REJECTED_TOKEN, rejected).commit()
     }
 
     private data class ResolvedIdentity(val opaqueUserId: String, val wasGenerated: Boolean)
@@ -278,6 +302,7 @@ internal object Cache {
         preferences.edit().clear().commit()
         recentRecordId = 0
         token = ""
+        rejectedToken = null
         opaqueUserId = ""
     }
 
