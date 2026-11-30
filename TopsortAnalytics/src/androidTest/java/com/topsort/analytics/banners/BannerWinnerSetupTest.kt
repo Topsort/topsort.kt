@@ -97,14 +97,12 @@ class BannerWinnerSetupTest {
      */
     @Test
     fun a_loaded_creative_reports_a_render_for_the_supplied_bid() {
-        runBlocking(Dispatchers.Main) {
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            EventPipelineHarness.runPendingEventWork()
+        setupAndAwaitLoad(setups = 1)
+        EventPipelineHarness.runPendingEventWork()
 
-            assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
-                .map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
-        }
+        assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
+            .map { it.resolvedBidId })
+            .containsExactly(winner.resolvedBidId)
     }
 
     /**
@@ -115,16 +113,29 @@ class BannerWinnerSetupTest {
      */
     @Test
     fun a_repeated_setup_with_the_same_winner_reports_the_render_once() {
-        runBlocking(Dispatchers.Main) {
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
-            EventPipelineHarness.runPendingEventWork()
+        // A setup replaced before its creative loads never reports, so only the last one does.
+        setupAndAwaitLoad(setups = 3)
+        EventPipelineHarness.runPendingEventWork()
 
-            assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
-                .map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
+        assertThat(fake.sent.filterIsInstance<RenderEvent>().flatMap { it.renders }
+            .map { it.resolvedBidId })
+            .containsExactly(winner.resolvedBidId)
+    }
+
+    /**
+     * Calls setup() [setups] times back to back on the main thread, then waits for the creative
+     * to load. The load completes on the main looper, so it cannot run inside the same block.
+     */
+    private fun setupAndAwaitLoad(setups: Int) {
+        val loaded = CountDownLatch(1)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            bannerView.onImageLoad { loaded.countDown() }
+            repeat(setups) {
+                bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
+            }
         }
+        assertThat(loaded.await(30, TimeUnit.SECONDS)).describedAs("creative loaded").isTrue()
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
     /**
@@ -145,12 +156,11 @@ class BannerWinnerSetupTest {
     }
 
     /**
-     * Through the real image loader: the stand-in URL cannot resolve, so the creative never
-     * reaches the view and there is no render to report.
+     * The creative fails to load, so it never reaches the view and there is no render to report.
      */
     @Test
     fun a_creative_that_fails_to_load_reports_no_render() {
-        Coil.reset()
+        failEveryCreative(context)
         val failed = CountDownLatch(1)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
