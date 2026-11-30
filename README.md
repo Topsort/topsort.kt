@@ -142,8 +142,9 @@ Analytics.reportRender(
 )
 ```
 
-To report several renders in one event, build them with `Render.Factory` and pass them to
-`Analytics.reportRenders(list)`.
+To report several renders at once, build them with `Render.Factory` and pass them to
+`Analytics.reportRenders(list)`. A list longer than 50 is split into events of at most 50, each
+delivered independently.
 
 ### Impressions
 
@@ -172,8 +173,9 @@ with a warning. That rule applies to your own `reportImpressionPromoted` calls a
 to `BannerView`, so report when the ad is actually on screen - not on every layout, redraw or
 recomposition. `BannerView` handles that itself: it reports only once the banner is shown, in a
 visible window and not clipped away. The record of reported bids is cleared when `setup`
-switches to a different user. To report several impressions in one event (a list screen,
-say), build them with `Impression.Factory` and pass them to `Analytics.reportImpressions(list)`.
+switches to a different user. To report several impressions at once (a list screen, say),
+build them with `Impression.Factory` and pass them to `Analytics.reportImpressions(list)`. A
+list longer than 50 is split into events of at most 50, each delivered independently.
 
 **Organic impression** (non-promoted content):
 

@@ -523,12 +523,13 @@ object Analytics : TopsortAnalytics {
     }
 
     /**
-     * Reports several impressions in one event, for a caller that builds a list of [Impression]
+     * Reports several impressions at once, for a caller that builds a list of [Impression]
      * itself via [Impression.Factory].
      *
-     * Split into chunks of at most [MAX_EVENTS_PER_REQUEST]: the API rejects a longer
-     * "impressions" array outright with a 400, which would permanently discard the whole batch
-     * rather than just the excess. Repeat reports of a resolved bid are dropped before splitting.
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
+     * rejects a longer "impressions" array outright with a 400, which would permanently discard the
+     * whole batch rather than just the excess. Repeat reports of a resolved bid are dropped before
+     * splitting.
      */
     public fun reportImpressions(
         impressions : List<Impression>,
@@ -568,13 +569,13 @@ object Analytics : TopsortAnalytics {
     }
 
     /**
-     * Reports several renders in one event - a page that inserts a whole batch of sponsored ads at
+     * Reports several renders at once - a page that inserts a whole batch of sponsored ads at
      * once, say. Public for the same reason [reportImpressions] is: a caller can build a list of
      * [Render] themselves via [Render.Factory] rather than reporting one render per call.
      *
-     * Split into chunks of at most [MAX_EVENTS_PER_REQUEST]: the API rejects a longer "renders"
-     * array outright with a 400, which would permanently discard the whole batch rather than just
-     * the excess.
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
+     * rejects a longer "renders" array outright with a 400, which would permanently discard the
+     * whole batch rather than just the excess.
      */
     public fun reportRenders(
         renders: List<Render>,
