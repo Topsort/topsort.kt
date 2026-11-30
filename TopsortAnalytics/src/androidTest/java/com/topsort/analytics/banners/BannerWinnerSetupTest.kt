@@ -58,8 +58,10 @@ class BannerWinnerSetupTest {
         // The creative loads, and Coil needs a size to load it; with no window, nothing lays the
         // view out. The impression's timing needs a window: see BannerVisibilityInWindowTest.
         loadEveryCreative(context)
-        bannerView.layout(0, 0, 100, 100)
+        // Lay out after addView: addView re-requests layout, and Coil waits for a pre-draw that
+        // never comes without a window while a layout is pending.
         parent.addView(bannerView)
+        bannerView.layout(0, 0, 100, 100)
     }
 
     @After
