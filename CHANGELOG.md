@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.1.3](https://github.com/Topsort/topsort.kt/compare/v4.1.2...v4.1.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* drop auction winners of unknown type instead of failing the response (INTE-4237) ([#267](https://github.com/Topsort/topsort.kt/issues/267)) ([72297d4](https://github.com/Topsort/topsort.kt/commit/72297d472a8ae6d71fd32cd44e0c314f263504df))
+* keep cached events on 401 and 403 (INTE-4233) ([#263](https://github.com/Topsort/topsort.kt/issues/263)) ([ddb76e2](https://github.com/Topsort/topsort.kt/commit/ddb76e296368cd62c8a2360e70830e1b8b67105f))
+* report banner render on load and impression on IAB viewability (INTE-4234) ([#264](https://github.com/Topsort/topsort.kt/issues/264)) ([d00eaea](https://github.com/Topsort/topsort.kt/commit/d00eaeaa0738562e2d966ea15b9335b827594f1d))
+* split reportImpressions batches above 50 (INTE-4236) ([#266](https://github.com/Topsort/topsort.kt/issues/266)) ([e5f619e](https://github.com/Topsort/topsort.kt/commit/e5f619e8ff0bb7e14aaf48c8310d0c728ace770b))
+
 ## [4.1.2](https://github.com/Topsort/topsort.kt/compare/v4.1.1...v4.1.2) (2026-11-25)
 
 
