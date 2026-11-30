@@ -142,8 +142,9 @@ Analytics.reportRender(
 )
 ```
 
-To report several renders in one event, build them with `Render.Factory` and pass them to
-`Analytics.reportRenders(list)`.
+To report several renders at once, build them with `Render.Factory` and pass them to
+`Analytics.reportRenders(list)`. A list longer than 50 is split into events of at most 50, each
+delivered independently.
 
 ### Impressions
 
@@ -172,8 +173,9 @@ with a warning. That rule applies to your own `reportImpressionPromoted` calls a
 to `BannerView`, so report when the ad is actually on screen - not on every layout, redraw or
 recomposition. `BannerView` handles that itself: it reports only once the banner is shown, in a
 visible window and not clipped away. The record of reported bids is cleared when `setup`
-switches to a different user. To report several impressions in one event (a list screen,
-say), build them with `Impression.Factory` and pass them to `Analytics.reportImpressions(list)`.
+switches to a different user. To report several impressions at once (a list screen, say),
+build them with `Impression.Factory` and pass them to `Analytics.reportImpressions(list)`. A
+list longer than 50 is split into events of at most 50, each delivered independently.
 
 **Organic impression** (non-promoted content):
 
@@ -363,6 +365,15 @@ lifecycleScope.launch {
 }
 ```
 
+`BannerView` reports the render once the creative has loaded, and the impression once at least
+half of the banner has been on screen for one continuous second, the IAB viewability standard. A
+creative that fails to load reports neither. Clipping by a scrolling parent or the window edge
+counts against the visible area; a sibling view or another window drawn on top does not. The area
+is measured as drawn, so a banner a carousel scales down is judged by its scaled size, and hiding
+the banner or sending the app to the background restarts the second. Each `setup()` reports its
+render and impression, and invokes `onImageLoad`, at most once, even when the view is detached and
+attached again and its creative reloads.
+
 `suspend fun runBannerAuction(config)` runs the same single-slot auction without a view. It returns
 null when there is no winner or the winner has no creative URL, and throws `AuctionError` on
 failure.
@@ -370,8 +381,8 @@ failure.
 ### Displaying a Banner You Resolved Yourself
 
 If you run the auction with your own HTTP stack, map the winner onto `BannerResponse` and let the
-view do the rest - load the creative, report the impression once the banner is on screen, report
-the click:
+view do the rest - load the creative, report the render and the impression as described above,
+report the click:
 
 ```kotlin
 val winner = BannerResponse(
@@ -495,7 +506,9 @@ launch if it keeps failing. Events are never dropped for being old. The only dro
 ## Error Handling
 
 Events the SDK gives up on are logged and dropped: rejected by the API with a 4xx (429 and 408
-are retried instead), evicted as the oldest once the cache passes 5,000 records, or stored in a
+are retried instead; 401 and 403 keep the event cached, and while the key stays rejected each
+`setup()` resends only the oldest one, so fix the key and call `setup()` again. Once a send succeeds
+the backlog drains at most 100 events per `setup()`, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
 form it can no longer read. To count that loss yourself, register a listener; it runs on
 the SDK's worker thread, so keep it quick and capture no `Context`:
 

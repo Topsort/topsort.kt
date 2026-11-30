@@ -20,7 +20,7 @@ internal fun attributeSet(context: Context): AttributeSet {
     return Xml.asAttributeSet(parser)
 }
 
-/** A winner with a stand-in creative; the URL never loads, which none of these tests need. */
+/** A winner with a stand-in creative. The URL never loads; see [loadEveryCreative]. */
 internal fun bannerWinner(resolvedBidId: String) = BannerResponse(
     id = "p_SA0238",
     type = EntityType.PRODUCT,

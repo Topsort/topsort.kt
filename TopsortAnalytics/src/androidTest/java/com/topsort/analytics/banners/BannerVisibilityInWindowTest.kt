@@ -1,16 +1,19 @@
 package com.topsort.analytics.banners
 
+import android.os.SystemClock
 import android.view.Choreographer
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import coil.Coil
 import com.topsort.analytics.Analytics
 import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.FakeAnalyticsHttpService
 import com.topsort.analytics.ReportedBids
 import com.topsort.analytics.UserIdentity
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.within
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -19,9 +22,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * The visibility gate against a real window: attach, detach, layout and scroll are the
- * framework's own, and the on-screen check is the real one. BannerVisibilityGateTest covers the
- * same logic with the check stubbed; this covers the check and the lifecycle wiring.
+ * The viewability gate against a real window: attach, detach, layout and scroll are the
+ * framework's own, the visible fraction is the real one, and the second runs on the real clock.
+ * BannerViewViewabilityTest covers the same logic with the fraction stubbed and the clock driven
+ * exactly; this covers the fraction and the lifecycle wiring.
  */
 @RunWith(AndroidJUnit4::class)
 class BannerVisibilityInWindowTest {
@@ -38,6 +42,7 @@ class BannerVisibilityInWindowTest {
     fun setUp() {
         fake = EventPipelineHarness.install()
         Analytics.setup(EventPipelineHarness.application, UserIdentity.of("test-user-id"), EventPipelineHarness.TOKEN)
+        loadEveryCreative(EventPipelineHarness.application)
         scenario = ActivityScenario.launch(BannerHostActivity::class.java)
         scenario.onActivity { activity ->
             check(activity.scrollView.height < BannerHostActivity.SPACER_HEIGHT_PX) {
@@ -54,6 +59,7 @@ class BannerVisibilityInWindowTest {
         try {
             if (::scenario.isInitialized) scenario.close()
         } finally {
+            Coil.reset()
             EventPipelineHarness.uninstall()
         }
     }
@@ -82,18 +88,24 @@ class BannerVisibilityInWindowTest {
         settle()
     }
 
-    private fun onScreen(): Boolean {
-        var result = false
-        scenario.onActivity { result = bannerView.isOnScreen() }
+    /** Past the one continuous second the impression waits for, then lets the main thread catch up. */
+    private fun waitPastViewableSecond() {
+        SystemClock.sleep(1_100)
+        settle()
+    }
+
+    private fun fraction(): Float {
+        var result = 0f
+        scenario.onActivity { result = bannerView.visibleFraction() }
         return result
     }
 
     @Test
     fun a_banner_below_the_fold_reports_nothing() {
         scenario.onActivity { bannerView.setup(bannerWinner("bid-below-fold"), "/home", null) { _, _ -> } }
-        settle()
+        waitPastViewableSecond()
 
-        assertThat(onScreen()).isFalse()
+        assertThat(fraction()).isZero()
         assertThat(reportedBids()).isEmpty()
     }
 
@@ -103,8 +115,9 @@ class BannerVisibilityInWindowTest {
         settle()
 
         scrollToBanner()
+        waitPastViewableSecond()
 
-        assertThat(onScreen()).isTrue()
+        assertThat(fraction()).isEqualTo(1f)
         assertThat(reportedBids()).containsExactly("bid-scrolled")
     }
 
@@ -125,10 +138,10 @@ class BannerVisibilityInWindowTest {
         assertThat(reportedBids()).isEmpty()
 
         scenario.onActivity { it.scrollView.scrollTo(0, BannerHostActivity.SPACER_HEIGHT_PX + BANNER_HEIGHT_PX) }
-        settle()
+        waitPastViewableSecond()
         ReportedBids.clear()
         scenario.onActivity { it.scrollView.scrollBy(0, -10) }
-        settle()
+        waitPastViewableSecond()
 
         assertThat(reportedBids()).containsExactly("bid-setup-before-attach")
     }
@@ -143,6 +156,7 @@ class BannerVisibilityInWindowTest {
         settle()
 
         scrollToBanner()
+        waitPastViewableSecond()
 
         assertThat(reportedBids()).containsExactly("bid-reattached")
     }
@@ -158,18 +172,65 @@ class BannerVisibilityInWindowTest {
         }
         settle()
         scenario.onActivity { it.scrollView.scrollTo(0, BannerHostActivity.SPACER_HEIGHT_PX + BANNER_HEIGHT_PX) }
-        settle()
+        waitPastViewableSecond()
 
         assertThat(reportedBids()).containsExactly("bid-from-code")
     }
 
-    /** A banner already on screen when setup() runs reports on the posted check, before any frame. */
+    /**
+     * A banner already on screen when setup() runs is owed its impression a second later, with
+     * nothing moving: no layout or scroll callback arrives to notice the second has passed.
+     */
     @Test
-    fun a_banner_already_on_screen_reports_without_waiting() {
+    fun a_banner_already_on_screen_reports_a_second_later_without_moving() {
         scrollToBanner()
         scenario.onActivity { bannerView.setup(bannerWinner("bid-already-visible"), "/home", null) { _, _ -> } }
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        assertThat(reportedBids()).isEmpty()
+
+        SystemClock.sleep(1_100)
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
         assertThat(reportedBids()).containsExactly("bid-already-visible")
+    }
+
+    /**
+     * A banner drawn smaller than its layout, as a carousel page transformer scales its pages, is
+     * judged by what is drawn: fully on screen at 0.6 scale is all of it, not the 36% its layout
+     * size would make it.
+     */
+    @Test
+    fun a_scaled_banner_fully_on_screen_counts_as_fully_visible() {
+        scenario.onActivity {
+            bannerView.scaleX = 0.6f
+            bannerView.scaleY = 0.6f
+            bannerView.setup(bannerWinner("bid-scaled"), "/home", null) { _, _ -> }
+        }
+        scrollToBanner()
+        waitPastViewableSecond()
+
+        assertThat(fraction()).isCloseTo(1f, within(0.02f))
+        assertThat(reportedBids()).containsExactly("bid-scaled")
+    }
+
+    /** Half the banner's area is the line: 40% on screen for a second is not viewable, 60% is. */
+    @Test
+    fun the_real_fraction_counts_only_a_banner_at_least_half_on_screen() {
+        scenario.onActivity { bannerView.setup(bannerWinner("bid-half"), "/home", null) { _, _ -> } }
+        settle()
+        val visibleAt = { px: Int ->
+            scenario.onActivity {
+                it.scrollView.scrollTo(0, BannerHostActivity.SPACER_HEIGHT_PX + px - it.scrollView.height)
+            }
+            waitPastViewableSecond()
+        }
+
+        visibleAt(BANNER_HEIGHT_PX * 2 / 5)
+        assertThat(fraction()).isCloseTo(0.4f, within(0.01f))
+        assertThat(reportedBids()).isEmpty()
+
+        visibleAt(BANNER_HEIGHT_PX * 3 / 5)
+        assertThat(fraction()).isCloseTo(0.6f, within(0.01f))
+        assertThat(reportedBids()).containsExactly("bid-half")
     }
 }

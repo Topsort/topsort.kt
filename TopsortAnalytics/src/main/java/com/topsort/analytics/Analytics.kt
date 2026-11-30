@@ -36,8 +36,8 @@ import com.topsort.analytics.worker.PendingEventSweepWorker
 private const val LOG_TAG = "TopSortAnalytics"
 private const val INVALID_CONFIG_ERROR_MESSAGE = "Please call setup from the application context before logging events"
 
-/** The events API rejects a "renders" array longer than this with a 400. */
-private const val MAX_RENDERS_PER_REQUEST = 50
+/** The events API rejects an "impressions" or "renders" array longer than this with a 400. */
+private const val MAX_EVENTS_PER_REQUEST = 50
 
 object Analytics : TopsortAnalytics {
 
@@ -522,6 +522,15 @@ object Analytics : TopsortAnalytics {
                 && workManager != null
     }
 
+    /**
+     * Reports several impressions at once, for a caller that builds a list of [Impression]
+     * itself via [Impression.Factory].
+     *
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
+     * rejects a longer "impressions" array outright with a 400, which would permanently discard the
+     * whole batch rather than just the excess. Repeat reports of a resolved bid are dropped before
+     * splitting.
+     */
     public fun reportImpressions(
         impressions : List<Impression>,
     ) {
@@ -535,12 +544,12 @@ object Analytics : TopsortAnalytics {
             return
         }
 
-        val impressionEvent = ImpressionEvent(
-            impressions = unreported.map { it.withResolvedOpaqueUserId() },
-        )
-
-        val recordId = Cache.storeImpression(impressionEvent)
-        enqueueReportedEvent(recordId, EventType.Impression)
+        unreported.map { it.withResolvedOpaqueUserId() }
+            .chunked(MAX_EVENTS_PER_REQUEST)
+            .forEach { chunk ->
+                val recordId = Cache.storeImpression(ImpressionEvent(impressions = chunk))
+                enqueueReportedEvent(recordId, EventType.Impression)
+            }
     }
 
     private fun reportClicks(
@@ -560,13 +569,13 @@ object Analytics : TopsortAnalytics {
     }
 
     /**
-     * Reports several renders in one event - a page that inserts a whole batch of sponsored ads at
+     * Reports several renders at once - a page that inserts a whole batch of sponsored ads at
      * once, say. Public for the same reason [reportImpressions] is: a caller can build a list of
      * [Render] themselves via [Render.Factory] rather than reporting one render per call.
      *
-     * Split into chunks of at most [MAX_RENDERS_PER_REQUEST]: the API rejects a longer "renders"
-     * array outright with a 400, which would permanently discard the whole batch rather than just
-     * the excess.
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
+     * rejects a longer "renders" array outright with a 400, which would permanently discard the
+     * whole batch rather than just the excess.
      */
     public fun reportRenders(
         renders: List<Render>,
@@ -582,7 +591,7 @@ object Analytics : TopsortAnalytics {
         }
 
         unreported.map { it.withResolvedOpaqueUserId() }
-            .chunked(MAX_RENDERS_PER_REQUEST)
+            .chunked(MAX_EVENTS_PER_REQUEST)
             .forEach { chunk ->
                 val recordId = Cache.storeRender(RenderEvent(renders = chunk))
                 enqueueReportedEvent(recordId, EventType.Render)
