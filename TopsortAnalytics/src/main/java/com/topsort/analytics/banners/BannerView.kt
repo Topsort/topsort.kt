@@ -141,6 +141,14 @@ class BannerView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        // Hiding or showing the banner need not bring a layout or a scroll (an INVISIBLE ancestor,
+        // the app going to the background and back), so neither callback would notice. The second
+        // starts over.
+        checkViewability()
+    }
+
     private var onNoWinnersCallback: (() -> Unit)? = null
     private var onErrorCallback: ((Throwable) -> Unit)? = null
     private var onImageLoadCallback: (() -> Unit)? = null
