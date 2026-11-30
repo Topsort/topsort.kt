@@ -327,7 +327,7 @@ object Analytics : TopsortAnalytics {
 
         // The API rejects an item at 0, but a gift line is part of a real purchase: leave it out
         // and send the rest. That is not a discard, so the listener does not hear it.
-        val (pricedItems, freeItems) = items.partition { it.unitPrice != 0 }
+        val (pricedItems, freeItems) = items.partition { !it.isFree }
         if (freeItems.isNotEmpty()) {
             Log.d(
                 LOG_TAG,

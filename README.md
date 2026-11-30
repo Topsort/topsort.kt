@@ -220,7 +220,7 @@ Analytics.reportPurchase(
         PurchasedItem(
             productId = "product-123",
             quantity = 2,
-            unitPrice = 20,  // price of one item in your marketplace currency
+            unitPriceDecimal = 12.95,  // price of one item in your marketplace currency
             vendorId = "vendor-456"  // Optional, for halo attribution
         )
     ),
@@ -229,9 +229,9 @@ Analytics.reportPurchase(
 )
 ```
 
-Every item needs a non-empty `productId`, a `quantity` of at least 1 and a `unitPrice`. Items at exactly 0, such as gifts, are left out and the rest of the purchase is sent. A purchase whose items are all at 0, or with any negative or missing price, is not reported, and neither is one that breaks another rule. The API would reject the whole purchase, so the SDK checks first: an invalid purchase is not sent, the reason is logged, and an `EventDiscardListener` hears about it as `DiscardReason.INVALID_EVENT`. That call runs on the thread that called `reportPurchase`, which may be the main thread, so keep the listener quick.
+Every item needs a non-empty `productId`, a `quantity` of at least 1 and a price. Items at exactly 0, such as gifts, are left out and the rest of the purchase is sent. A purchase whose items are all at 0, or with any negative or missing price, is not reported, and neither is one that breaks another rule. The API would reject the whole purchase, so the SDK checks first: an invalid purchase is not sent, the reason is logged, and an `EventDiscardListener` hears about it as `DiscardReason.INVALID_EVENT`. That call runs on the thread that called `reportPurchase`, which may be the main thread, so keep the listener quick.
 
-Always set `unitPrice`. It is the price of a single item in major units of your marketplace currency, not cents: an item priced at $25 is sent as `25`, not `2500`. In 4.1.0 it is an `Int`, so only whole amounts can be sent. Topsort attributes the purchase from the shopper's earlier clicks and impressions, so a purchase carries no bid id.
+Always set `unitPriceDecimal`. It is the price of a single item in major units of your marketplace currency, not cents: an item priced at $12.95 is sent as `12.95`, not `1295`. The older `unitPrice` field is an `Int`, so it cannot carry a fraction; it still works but is deprecated, and when both are set `unitPriceDecimal` is sent. Topsort attributes the purchase from the shopper's earlier clicks and impressions, so a purchase carries no bid id.
 
 ### Page Views
 

@@ -586,20 +586,26 @@ public final class com/topsort/analytics/model/PurchaseEvent$Companion {
 
 public final class com/topsort/analytics/model/PurchasedItem {
 	public static final field Companion Lcom/topsort/analytics/model/PurchasedItem$Companion;
-	public fun <init> (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;)V
 	public synthetic fun <init> (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;)V
+	public synthetic fun <init> (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()I
 	public final fun component3 ()Ljava/lang/Integer;
 	public final fun component4 ()Ljava/lang/String;
 	public final fun component5 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;)Lcom/topsort/analytics/model/PurchasedItem;
+	public final fun component6 ()Ljava/lang/Double;
+	public final synthetic fun copy (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;)Lcom/topsort/analytics/model/PurchasedItem;
+	public final fun copy (Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;)Lcom/topsort/analytics/model/PurchasedItem;
 	public static synthetic fun copy$default (Lcom/topsort/analytics/model/PurchasedItem;Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lcom/topsort/analytics/model/PurchasedItem;
+	public static synthetic fun copy$default (Lcom/topsort/analytics/model/PurchasedItem;Ljava/lang/String;ILjava/lang/Integer;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;ILjava/lang/Object;)Lcom/topsort/analytics/model/PurchasedItem;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getProductId ()Ljava/lang/String;
 	public final fun getQuantity ()I
 	public final fun getResolvedBidId ()Ljava/lang/String;
 	public final fun getUnitPrice ()Ljava/lang/Integer;
+	public final fun getUnitPriceDecimal ()Ljava/lang/Double;
 	public final fun getVendorId ()Ljava/lang/String;
 	public fun hashCode ()I
 	public final fun toJsonObject ()Lorg/json/JSONObject;

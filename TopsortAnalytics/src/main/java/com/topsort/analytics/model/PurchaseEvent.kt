@@ -1,7 +1,6 @@
 package com.topsort.analytics.model
 
 import androidx.annotation.IntRange
-import com.topsort.analytics.core.getIntOrNull
 import com.topsort.analytics.core.getListFromJsonArray
 import com.topsort.analytics.core.getStringOrNull
 import com.topsort.analytics.model.auctions.Device
@@ -118,13 +117,14 @@ data class PurchasedItem(
     @IntRange(from = 1) val quantity: Int,
 
     /**
-     * Price of a single item in the marketplace currency's major unit, not in cents.
-     * Example: an item priced at $25 is sent as 25, not 2500.
-     * This field is an Int, so fractional prices such as 25.35 cannot be sent exactly.
-     * Nullable in this SDK, but the API requires it. Items at exactly 0, such as gifts, are left
-     * out of the purchase; a purchase whose items are all at 0, or with any negative or missing
-     * price, is not reported.
+     * Whole price of a single item in the marketplace currency's major unit, not in cents.
+     * Example: an item priced at $25 is sent as 25, not 2500. It cannot carry a fraction, so use
+     * [unitPriceDecimal] instead; when both are set, [unitPriceDecimal] is sent.
      */
+    @Deprecated(
+        "An Int cannot carry a fractional price such as 12.95. Use unitPriceDecimal.",
+        ReplaceWith("unitPriceDecimal"),
+    )
     @IntRange(from = 0) val unitPrice: Int? = null,
 
     /**
@@ -139,7 +139,44 @@ data class PurchasedItem(
      * Used to attribute purchases to vendors when applicable.
      */
     val vendorId: String? = null,
+
+    /**
+     * Price of a single item in the marketplace currency's major unit, not in cents.
+     * Example: an item priced at $12.95 is sent as 12.95, not 1295.
+     * Nullable in this SDK, but the API requires a price: set this or the deprecated [unitPrice].
+     * Items at exactly 0, such as gifts, are left out of the purchase; a purchase whose items are
+     * all at 0, or with any negative, missing or non-finite price, is not reported.
+     */
+    val unitPriceDecimal: Double? = null,
 ) {
+
+    /** Kept so code compiled against 4.1 and earlier still links. */
+    @Deprecated("Binary compatibility only.", level = DeprecationLevel.HIDDEN)
+    constructor(
+        productId: String,
+        quantity: Int,
+        unitPrice: Int? = null,
+        resolvedBidId: String? = null,
+        vendorId: String? = null,
+    ) : this(productId, quantity, unitPrice, resolvedBidId, vendorId, null)
+
+    /** Kept so code compiled against 4.1 and earlier still links. */
+    @Deprecated("Binary compatibility only.", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        productId: String = this.productId,
+        quantity: Int = this.quantity,
+        unitPrice: Int? = this.unitPrice,
+        resolvedBidId: String? = this.resolvedBidId,
+        vendorId: String? = this.vendorId,
+    ): PurchasedItem = copy(productId, quantity, unitPrice, resolvedBidId, vendorId, unitPriceDecimal)
+
+    /** The price the caller set, as given: [unitPriceDecimal] when present, else [unitPrice]. */
+    internal val price: Number?
+        get() = unitPriceDecimal ?: unitPrice
+
+    /** An item at exactly 0, such as a gift, which is left out of the purchase. */
+    internal val isFree: Boolean
+        get() = price?.toDouble() == 0.0
 
     fun toJsonObject(): JSONObject {
         return JSONObject()
@@ -147,18 +184,24 @@ data class PurchasedItem(
             .put("quantity", quantity)
             .apply {
                 // Consistent null handling: omit keys when value is null
-                unitPrice?.let { put("unitPrice", it) }
+                price?.let { put("unitPrice", it) }
                 vendorId?.let { put("vendorId", it) }
             }
     }
 
     companion object {
         fun fromJsonObject(json: JSONObject): PurchasedItem {
+            // Older versions cached an Int; this one caches whichever field the caller set. A
+            // whole number comes back as unitPrice, so a record cached before 4.2 is unchanged.
+            val price = json.opt("unitPrice") as? Number
+            val wholePrice = price?.takeIf { it is Int || it is Long }?.toLong()
+                ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
             return PurchasedItem(
                 productId = json.getString("productId"),
                 quantity = json.getInt("quantity"),
-                unitPrice = json.getIntOrNull("unitPrice"),
+                unitPrice = wholePrice,
                 vendorId = json.getStringOrNull("vendorId"),
+                unitPriceDecimal = if (wholePrice == null) price?.toDouble() else null,
             )
         }
     }
@@ -173,15 +216,18 @@ data class PurchasedItem(
  */
 internal fun purchaseItemErrors(items: List<PurchasedItem>): List<String> {
     if (items.isEmpty()) return listOf("items must not be empty")
-    if (items.all { it.unitPrice == 0 }) return listOf("total price is zero: every item has unitPrice 0")
-    return items.withIndex().filter { it.value.unitPrice != 0 }.flatMap { (index, item) ->
+    if (items.all { it.isFree }) return listOf("total price is zero: every item has unitPrice 0")
+    return items.withIndex().filter { !it.value.isFree }.flatMap { (index, item) ->
         val prefix = "items[$index] (${item.productId})"
+        val price = item.price
         listOfNotNull(
             "$prefix: productId must not be empty".takeIf { item.productId.isEmpty() },
             "$prefix: quantity must be at least 1, was ${item.quantity}".takeIf { item.quantity < 1 },
             when {
-                item.unitPrice == null -> "$prefix: unitPrice is required"
-                item.unitPrice <= 0 -> "$prefix: unitPrice must be greater than 0, was ${item.unitPrice}"
+                price == null -> "$prefix: unitPrice is required"
+                // NaN and infinity are not JSON numbers: org.json throws on them.
+                !price.toDouble().isFinite() -> "$prefix: unitPrice must be a finite number, was $price"
+                price.toDouble() <= 0 -> "$prefix: unitPrice must be greater than 0, was $price"
                 else -> null
             },
         )

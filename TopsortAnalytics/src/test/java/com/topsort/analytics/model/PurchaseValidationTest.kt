@@ -58,6 +58,39 @@ internal class PurchaseValidationTest {
     }
 
     @Test
+    fun `a decimal unitPrice is valid`() {
+        assertThat(purchaseItemErrors(listOf(PurchasedItem(productId = "p1", quantity = 1, unitPriceDecimal = 12.95))))
+            .isEmpty()
+    }
+
+    @Test
+    fun `a decimal unitPrice of zero is a gift`() {
+        val gift = PurchasedItem(productId = "gift", quantity = 1, unitPriceDecimal = 0.0)
+
+        assertThat(purchaseItemErrors(listOf(valid, gift))).isEmpty()
+        assertThat(purchaseItemErrors(listOf(gift)))
+            .containsExactly("total price is zero: every item has unitPrice 0")
+    }
+
+    @Test
+    fun `a negative decimal unitPrice is rejected`() {
+        assertThat(purchaseItemErrors(listOf(PurchasedItem(productId = "p1", quantity = 1, unitPriceDecimal = -0.5))))
+            .containsExactly("items[0] (p1): unitPrice must be greater than 0, was -0.5")
+    }
+
+    @Test
+    fun `a non-finite decimal unitPrice is rejected`() {
+        val items = listOf(Double.NaN, Double.POSITIVE_INFINITY).map {
+            PurchasedItem(productId = "p1", quantity = 1, unitPriceDecimal = it)
+        }
+
+        assertThat(purchaseItemErrors(items)).containsExactly(
+            "items[0] (p1): unitPrice must be a finite number, was NaN",
+            "items[1] (p1): unitPrice must be a finite number, was Infinity",
+        )
+    }
+
+    @Test
     fun `zero quantity is rejected`() {
         assertThat(purchaseItemErrors(listOf(valid.copy(quantity = 0))))
             .containsExactly("items[0] (p1): quantity must be at least 1, was 0")

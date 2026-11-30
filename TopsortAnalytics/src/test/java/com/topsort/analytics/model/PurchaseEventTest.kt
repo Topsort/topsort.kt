@@ -390,4 +390,81 @@ internal class PurchaseEventTest {
         assertThat(item1).isEqualTo(item2)
         assertThat(item1).isNotEqualTo(item3)
     }
+
+    @Test
+    fun `a decimal unitPrice serializes as a JSON number with its fraction`() {
+        val json = PurchasedItem(productId = "p1", quantity = 1, unitPriceDecimal = 12.95).toJsonObject()
+
+        assertThat(json.toString()).contains("\"unitPrice\":12.95")
+        assertThat(json.has("unitPriceDecimal")).isFalse()
+    }
+
+    @Test
+    fun `an Int unitPrice still serializes as a whole JSON number`() {
+        val json = PurchasedItem(productId = "p1", quantity = 1, unitPrice = 25).toJsonObject()
+
+        assertThat(json.toString()).contains("\"unitPrice\":25")
+        assertThat(json.toString()).doesNotContain("25.0")
+    }
+
+    @Test
+    fun `the decimal unitPrice wins when both are set`() {
+        val json = PurchasedItem(productId = "p1", quantity = 1, unitPrice = 12, unitPriceDecimal = 12.95)
+            .toJsonObject()
+
+        assertThat(json.toString()).contains("\"unitPrice\":12.95")
+    }
+
+    @Test
+    fun `a body cached by an older version with an integer unitPrice round-trips unchanged`() {
+        val cached = """{"productId":"p1","quantity":2,"unitPrice":2500,"vendorId":"v1"}"""
+
+        val item = PurchasedItem.fromJsonObject(JSONObject(cached))
+
+        assertThat(item).isEqualTo(PurchasedItem(productId = "p1", quantity = 2, unitPrice = 2500, vendorId = "v1"))
+        assertThat(item.toJsonObject().get("unitPrice")).isEqualTo(2500)
+    }
+
+    @Test
+    fun `a cached decimal unitPrice round-trips`() {
+        val original = PurchasedItem(productId = "p1", quantity = 1, unitPriceDecimal = 12.95)
+
+        val item = PurchasedItem.fromJsonObject(JSONObject(original.toJsonObject().toString()))
+
+        assertThat(item).isEqualTo(original)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `code compiled against the five-argument copy still links`() {
+        // Call the hidden overload the way an old binary does, by its JVM signature.
+        val copy = PurchasedItem::class.java.getMethod(
+            "copy",
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Integer::class.java,
+            String::class.java,
+            String::class.java,
+        )
+        val item = PurchasedItem(productId = "p1", quantity = 1, unitPrice = 10)
+
+        val copied = copy.invoke(item, "p2", 3, 20, null, "v1") as PurchasedItem
+
+        assertThat(copied).isEqualTo(PurchasedItem(productId = "p2", quantity = 3, unitPrice = 20, vendorId = "v1"))
+    }
+
+    @Test
+    fun `code compiled against the five-argument constructor still links`() {
+        val constructor = PurchasedItem::class.java.getConstructor(
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Integer::class.java,
+            String::class.java,
+            String::class.java,
+        )
+
+        val item = constructor.newInstance("p1", 2, 25, null, null)
+
+        assertThat(item).isEqualTo(PurchasedItem(productId = "p1", quantity = 2, unitPrice = 25))
+    }
 }
