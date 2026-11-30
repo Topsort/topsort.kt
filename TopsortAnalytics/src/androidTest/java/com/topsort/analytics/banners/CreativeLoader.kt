@@ -15,8 +15,8 @@ import coil.request.SuccessResult
  * arms its impression only once the creative has loaded, and the stand-in URL in [bannerWinner]
  * never does. Undo with [Coil.reset].
  *
- * The request still goes through Coil, so it still waits for the view to have a size: a view
- * with no window has to be laid out by hand before its creative loads.
+ * The request still goes through Coil, so the creative loads only into a view attached to a
+ * window: Coil parks a request for a detached view until it is attached.
  */
 internal fun loadEveryCreative(context: Context) {
     val succeed = object : Interceptor {

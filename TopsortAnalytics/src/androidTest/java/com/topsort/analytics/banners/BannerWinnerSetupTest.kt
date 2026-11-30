@@ -1,7 +1,7 @@
 package com.topsort.analytics.banners
 
-import android.content.Context
-import android.widget.FrameLayout
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import coil.Coil
@@ -32,8 +32,11 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class BannerWinnerSetupTest {
 
-    private lateinit var context: Context
-    private lateinit var parent: FrameLayout
+    private companion object {
+        const val BANNER_HEIGHT_PX = 200
+    }
+
+    private lateinit var scenario: ActivityScenario<BannerHostActivity>
     private lateinit var bannerView: BannerView
     private lateinit var fake: FakeAnalyticsHttpService
 
@@ -46,29 +49,31 @@ class BannerWinnerSetupTest {
 
     @Before
     fun setUp() {
-        context = InstrumentationRegistry.getInstrumentation().targetContext
         fake = EventPipelineHarness.install()
         Analytics.setup(
             EventPipelineHarness.application,
             UserIdentity.of("test-user-id"),
             EventPipelineHarness.TOKEN,
         )
-        parent = FrameLayout(context)
-        bannerView = BannerView(context, attributeSet(context))
-        // The creative loads, and Coil needs a size to load it; with no window, nothing lays the
-        // view out. The impression's timing needs a window: see BannerVisibilityInWindowTest.
-        loadEveryCreative(context)
-        // Lay out after addView: addView re-requests layout, and Coil waits for a pre-draw that
-        // never comes without a window while a layout is pending.
-        parent.addView(bannerView)
-        bannerView.layout(0, 0, 100, 100)
+        loadEveryCreative(EventPipelineHarness.application)
+        // Coil loads a creative only into a view attached to a window, so the banner gets a real
+        // one. The impression's timing is covered by BannerVisibilityInWindowTest.
+        scenario = ActivityScenario.launch(BannerHostActivity::class.java)
+        scenario.onActivity { activity ->
+            bannerView = BannerView(activity, attributeSet(activity))
+            activity.column.addView(bannerView, MATCH_PARENT, BANNER_HEIGHT_PX)
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
     @After
     fun tearDown() {
-        parent.removeAllViews()
-        Coil.reset()
-        EventPipelineHarness.uninstall()
+        try {
+            if (::scenario.isInitialized) scenario.close()
+        } finally {
+            Coil.reset()
+            EventPipelineHarness.uninstall()
+        }
     }
 
     /** A click reports against the supplied bid and hands the entity back to the caller. */
@@ -162,7 +167,7 @@ class BannerWinnerSetupTest {
      */
     @Test
     fun a_creative_that_fails_to_load_reports_no_render() {
-        failEveryCreative(context)
+        failEveryCreative(EventPipelineHarness.application)
         val failed = CountDownLatch(1)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
