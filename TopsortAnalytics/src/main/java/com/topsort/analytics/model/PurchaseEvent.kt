@@ -156,7 +156,7 @@ data class PurchasedItem(
      */
     @Deprecated(
         "Use the constructor that takes unitPriceDecimal.",
-        ReplaceWith("PurchasedItem(productId, quantity, null, resolvedBidId, vendorId, unitPriceDecimal)"),
+        ReplaceWith("PurchasedItem(productId, quantity, null, resolvedBidId, vendorId, unitPrice?.toDouble())"),
     )
     constructor(
         productId: String,
