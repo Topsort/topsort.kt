@@ -256,4 +256,59 @@ class EventDeliveryTest {
         assertThat(fake.rendersSent.map { it.renders.size }).containsExactlyInAnyOrder(50, 1)
         assertThat(fake.rendersSent.flatMap { it.renders }).hasSize(51)
     }
+
+    private fun promotedImpressions(count: Int, bidPrefix: String = "bid-") =
+        (1..count).map {
+            Impression.Factory.buildPromoted(
+                resolvedBidId = "$bidPrefix$it",
+                placement = Placement(path = "/delivery"),
+                occurredAt = "2026-08-25T00:00:00.000Z",
+                opaqueUserId = EventPipelineHarness.OPAQUE_USER_ID,
+                id = randomId("impression_"),
+            )
+        }
+
+    /**
+     * The events API rejects an "impressions" array longer than 50 with a 400, discarding the whole
+     * batch. A larger batch must be split into records of at most 50.
+     */
+    @Test
+    fun a_batch_of_120_impressions_is_split_into_three_records() {
+        setUpWith()
+
+        Analytics.reportImpressions(promotedImpressions(120))
+
+        assertThat(Cache.cachedRecordIds()).hasSize(3)
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent.map { it.impressions.size })
+            .containsExactlyInAnyOrder(50, 50, 20)
+    }
+
+    @Test
+    fun a_batch_of_50_impressions_is_one_record() {
+        setUpWith()
+
+        Analytics.reportImpressions(promotedImpressions(50))
+
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent.map { it.impressions.size }).containsExactly(50)
+    }
+
+    /**
+     * Chunking an unfiltered list of 65 would give 50 and 15. Dropping the 10 repeats first leaves
+     * 55, which splits into 50 and 5.
+     */
+    @Test
+    fun repeat_bids_are_dropped_before_impressions_are_chunked() {
+        setUpWith()
+
+        Analytics.reportImpressions(promotedImpressions(55) + promotedImpressions(10))
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent.map { it.impressions.size })
+            .containsExactlyInAnyOrder(50, 5)
+    }
 }
