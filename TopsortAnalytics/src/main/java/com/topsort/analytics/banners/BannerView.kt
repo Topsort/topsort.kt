@@ -161,11 +161,16 @@ class BannerView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
-    override fun onVisibilityAggregated(isVisible: Boolean) {
-        super.onVisibilityAggregated(isVisible)
-        // Hiding or showing the banner need not bring a layout or a scroll (an INVISIBLE ancestor,
-        // the app going to the background and back), so neither callback would notice. The second
-        // starts over.
+    // Hiding or showing the banner need not bring a layout or a scroll (an INVISIBLE ancestor, the
+    // app going to the background and back), so neither callback would notice. The second starts
+    // over. Protected hooks rather than the public onVisibilityAggregated, which would widen the API.
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        checkViewability()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
         checkViewability()
     }
 

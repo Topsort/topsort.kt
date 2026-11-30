@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.drawable.ColorDrawable
 import android.os.Looper
 import android.os.SystemClock
+import android.view.View
 import android.widget.FrameLayout
 import coil.Coil
 import coil.ImageLoader
@@ -271,20 +272,18 @@ class BannerViewViewabilityTest {
      * Hiding the banner (an INVISIBLE ancestor, the app going to the background) need not bring a
      * layout or a scroll, yet it left the screen. The second starts over when it is shown again.
      *
-     * The framework reports the change through onVisibilityAggregated, but only from a visible
-     * window, and Robolectric's never is. So the call is made here as the framework would make it.
      */
     @Test
-    fun hiding_and_showing_the_banner_restarts_the_second() {
+    fun hiding_and_showing_an_ancestor_restarts_the_second() {
         fraction = 1f
         setup("bid-hidden")
         advance(500)
 
         fraction = 0f
-        bannerView.onVisibilityAggregated(false)
+        parent.visibility = View.INVISIBLE
         fraction = 1f
         val shownAt = SystemClock.uptimeMillis()
-        bannerView.onVisibilityAggregated(true)
+        parent.visibility = View.VISIBLE
 
         advanceTo(shownAt, 999)
         verifyImpressions("bid-hidden", 0)
