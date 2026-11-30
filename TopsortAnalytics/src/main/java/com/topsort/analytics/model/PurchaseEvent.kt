@@ -150,8 +150,14 @@ data class PurchasedItem(
     val unitPriceDecimal: Double? = null,
 ) {
 
-    /** Kept so code compiled against 4.1 and earlier still links. */
-    @Deprecated("Binary compatibility only.", level = DeprecationLevel.HIDDEN)
+    /**
+     * Kept so code compiled against 4.1 and earlier still links, and so Java source written
+     * against it still compiles: a HIDDEN constructor is invisible to Java source too.
+     */
+    @Deprecated(
+        "Use the constructor that takes unitPriceDecimal.",
+        ReplaceWith("PurchasedItem(productId, quantity, null, resolvedBidId, vendorId, unitPriceDecimal)"),
+    )
     constructor(
         productId: String,
         quantity: Int,
