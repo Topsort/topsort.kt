@@ -66,6 +66,13 @@ internal object Cache {
     @Volatile
     private var rejectedToken: String? = null
 
+    /**
+     * Orders writes to [rejectedToken] so memory and disk agree when two workers race. Not the
+     * Cache monitor: those writes commit to disk from worker threads, and storeEvent takes the
+     * monitor on the host's UI thread.
+     */
+    private val rejectedTokenLock = Any()
+
     @Volatile
     private var opaqueUserId: String = ""
 
@@ -198,24 +205,31 @@ internal object Cache {
      * rather than reading [token], because setup() may have installed a new one while the request
      * was in flight, and that one has not been tried. Written synchronously: this runs on a worker
      * thread, and losing the write would make the next launch resend the same refused token.
+     * Holds [rejectedTokenLock] rather than the Cache monitor, so storeEvent and setup on the
+     * host's UI thread never wait behind this commit, and skips the write when the token is
+     * already marked, so a revoked key costs one write rather than one per event.
      */
-    @Synchronized
     fun rejectToken(rejected: String) {
-        rejectedToken = rejected
-        preferences.edit().putString(KEY_REJECTED_TOKEN, rejected).commit()
+        synchronized(rejectedTokenLock) {
+            if (rejectedToken == rejected) return
+            rejectedToken = rejected
+            preferences.edit().putString(KEY_REJECTED_TOKEN, rejected).commit()
+        }
     }
 
     /**
      * Clears the rejected mark after the events API accepted [accepted]. A 401 or 403 is not proof
      * the key is revoked - a gateway can answer one for a key that still works - and without this
      * an app that passes the same key on every launch would stay silenced for good. Only clears a
-     * mark set for [accepted]: a mark for a different token says nothing about this one.
+     * mark set for [accepted]: a mark for a different token says nothing about this one. Holds
+     * [rejectedTokenLock] for the same reason [rejectToken] does.
      */
-    @Synchronized
     fun acceptToken(accepted: String) {
-        if (rejectedToken != accepted) return
-        rejectedToken = null
-        preferences.edit().remove(KEY_REJECTED_TOKEN).commit()
+        synchronized(rejectedTokenLock) {
+            if (rejectedToken != accepted) return
+            rejectedToken = null
+            preferences.edit().remove(KEY_REJECTED_TOKEN).commit()
+        }
     }
 
     private data class ResolvedIdentity(val opaqueUserId: String, val wasGenerated: Boolean)
