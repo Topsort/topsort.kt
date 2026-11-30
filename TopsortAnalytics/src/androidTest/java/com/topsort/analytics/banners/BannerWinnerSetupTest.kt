@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.FrameLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import coil.Coil
 import com.topsort.analytics.Analytics
 import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.FakeAnalyticsHttpService
@@ -18,6 +19,8 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The overload that takes a winner someone else resolved.
@@ -52,15 +55,17 @@ class BannerWinnerSetupTest {
         )
         parent = FrameLayout(context)
         bannerView = BannerView(context, attributeSet(context))
-        // Test views have no window, so the real on-screen check is always false. These tests are
-        // about what setup() does once the banner is showing; BannerVisibilityGateTest covers the gate.
-        bannerView.isOnScreen = { true }
+        // The creative loads, and Coil needs a size to load it; with no window, nothing lays the
+        // view out. The impression's timing needs a window: see BannerVisibilityInWindowTest.
+        loadEveryCreative(context)
+        bannerView.layout(0, 0, 100, 100)
         parent.addView(bannerView)
     }
 
     @After
     fun tearDown() {
         parent.removeAllViews()
+        Coil.reset()
         EventPipelineHarness.uninstall()
     }
 
@@ -87,11 +92,11 @@ class BannerWinnerSetupTest {
     }
 
     /**
-     * The render fires immediately on setup - the winner entering this view - not gated on
-     * visibility or the image load the way the impression is.
+     * The render fires once the creative has loaded - the ad is then in the view - not gated on
+     * visibility the way the impression is.
      */
     @Test
-    fun setup_reports_a_render_immediately_for_the_supplied_bid() {
+    fun a_loaded_creative_reports_a_render_for_the_supplied_bid() {
         runBlocking(Dispatchers.Main) {
             bannerView.setup(winner, path = "/search", location = "banner_top") { _, _ -> }
             EventPipelineHarness.runPendingEventWork()
@@ -140,25 +145,23 @@ class BannerWinnerSetupTest {
     }
 
     /**
-     * Two setups before a layout pass must leave one listener, not two.
-     *
-     * Different winners on purpose: with the same bid the per-bid deduplication would mask a
-     * second report, and this is testing the view, not that guard. The first banner never
-     * reached the screen, so it is owed no impression.
+     * Through the real image loader: the stand-in URL cannot resolve, so the creative never
+     * reaches the view and there is no render to report.
      */
     @Test
-    fun a_second_setup_replaces_the_pending_impression_of_the_first() {
-        runBlocking(Dispatchers.Main) {
-            val superseded = winner.copy(resolvedBidId = "bid-that-never-reached-the-screen")
-
-            bannerView.setup(superseded, path = "/search", location = null) { _, _ -> }
-            bannerView.setup(winner, path = "/search", location = null) { _, _ -> }
-            bannerView.viewTreeObserver.dispatchOnGlobalLayout()
-            EventPipelineHarness.runPendingEventWork()
-
-            assertThat(fake.impressionsSent.flatMap { it.impressions }.map { it.resolvedBidId })
-                .containsExactly(winner.resolvedBidId)
+    fun a_creative_that_fails_to_load_reports_no_render() {
+        Coil.reset()
+        val failed = CountDownLatch(1)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            bannerView.onError { failed.countDown() }
+                .setup(winner, path = "/search", location = null) { _, _ -> }
         }
+
+        assertThat(failed.await(30, TimeUnit.SECONDS)).describedAs("creative load failed").isTrue()
+        instrumentation.waitForIdleSync()
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(fake.rendersSent).isEmpty()
     }
 
     /**

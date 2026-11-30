@@ -16,6 +16,11 @@ import com.topsort.analytics.model.auctions.AuctionError
 import com.topsort.analytics.model.auctions.EntityType
 import kotlinx.coroutines.CancellationException
 
+/** IAB display viewability: the share of the banner's area that must be on screen... */
+private const val VIEWABLE_FRACTION = 0.5f
+
+/** ...for this long without interruption. */
+private const val VIEWABLE_DURATION_MS = 1000L
 
 /**
  * View for displaying banners powered by auctions.
@@ -34,31 +39,73 @@ class BannerView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : ImageView(context, attrs, defStyleAttr) {
 
-    /** The impression owed to the current winner, reported once the view is on screen. */
+    /**
+     * The impression owed to the current winner. Armed only once its creative has loaded, and
+     * reported once the banner is viewable: [VIEWABLE_FRACTION] of it visible for
+     * [VIEWABLE_DURATION_MS] without interruption, the IAB standard.
+     */
     private var pendingImpression: (() -> Unit)? = null
 
-    private val onLayout = ViewTreeObserver.OnGlobalLayoutListener { reportIfOnScreen() }
-    private val onScroll = ViewTreeObserver.OnScrollChangedListener { reportIfOnScreen() }
+    /** Bumped by every setup(), so a load that finishes for a replaced winner is ignored. */
+    private var setupGeneration = 0
+
+    private val onLayout = ViewTreeObserver.OnGlobalLayoutListener { checkViewability() }
+    private val onScroll = ViewTreeObserver.OnScrollChangedListener { checkViewability() }
+
+    // Layout and scroll callbacks stop once nothing moves, so the second has to be timed.
+    private val viewableTimer = Runnable { onViewableTimerFired() }
+    private var viewableTimerRunning = false
 
     private val visibleRect = Rect()
 
     /**
-     * Whether the banner is on screen: shown with every ancestor, in a visible window, and not
-     * clipped away by an ancestor. Occlusion by a sibling or another window is not detected, and
-     * there is no duration - the IAB viewable standard is tracked separately. Replaceable in
-     * tests, where views have no window.
+     * The fraction of the banner's area on screen, from 0 to 1: zero unless it is shown with
+     * every ancestor in a visible window, otherwise the share not clipped away by an ancestor or
+     * the window. Occlusion by a sibling or another window is not detected. Replaceable in tests,
+     * where views have no window.
      */
     @VisibleForTesting
-    internal var isOnScreen: () -> Boolean = {
-        isShown && windowVisibility == VISIBLE && getGlobalVisibleRect(visibleRect)
+    internal var visibleFraction: () -> Float = {
+        val area = width.toLong() * height
+        val shown = isShown && windowVisibility == VISIBLE
+        if (!shown || area == 0L || !getGlobalVisibleRect(visibleRect)) {
+            0f
+        } else {
+            (visibleRect.width().toLong() * visibleRect.height() / area.toFloat()).coerceAtMost(1f)
+        }
     }
 
-    private fun reportIfOnScreen() {
+    private fun isViewable() = visibleFraction() >= VIEWABLE_FRACTION
+
+    private fun checkViewability() {
+        if (pendingImpression == null) return
+        if (!isViewable()) {
+            cancelViewableTimer()
+        } else if (!viewableTimerRunning) {
+            viewableTimerRunning = true
+            postDelayed(viewableTimer, VIEWABLE_DURATION_MS)
+        }
+    }
+
+    private fun onViewableTimerFired() {
+        viewableTimerRunning = false
         val report = pendingImpression ?: return
-        if (!isOnScreen()) return
+        // Below the threshold now: the next layout or scroll that brings it back starts over.
+        if (!isViewable()) return
         pendingImpression = null
         stopWatching()
         report()
+    }
+
+    private fun cancelViewableTimer() {
+        removeCallbacks(viewableTimer)
+        viewableTimerRunning = false
+    }
+
+    private fun cancelPendingImpression() {
+        pendingImpression = null
+        cancelViewableTimer()
+        stopWatching()
     }
 
     private fun startWatching() {
@@ -81,6 +128,8 @@ class BannerView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        // The second on screen restarts from zero; the impression itself is still owed.
+        cancelViewableTimer()
         stopWatching()
         super.onDetachedFromWindow()
     }
@@ -186,10 +235,12 @@ class BannerView @JvmOverloads constructor(
      *
      * Use this when the auction is yours to run - your own HTTP stack, your own auth, retries or
      * telemetry, or a winner you resolved earlier and cached. Map whatever your auction returned
-     * onto [BannerResponse] and this view does the rest: reports the render immediately, since the
-     * winner is entering the view right here; loads the creative; reports the impression once the
-     * banner is on screen - not on layout, which happens below the fold too - and reports a click
-     * when it is tapped. Call from the main thread.
+     * onto [BannerResponse] and this view does the rest: loads the creative; reports the render
+     * once it has loaded, since only then is the ad in the view; reports the impression once the
+     * banner is viewable by the IAB standard - at least half of it on screen for one continuous
+     * second, not merely laid out, which happens below the fold too - and reports a click when it
+     * is tapped. A creative that fails to load reports neither a render nor an impression. Call
+     * from the main thread.
      *
      * The point of this overload is that reporting stays here. The impression must fire once per
      * resolved bid, when the ad is really on screen - not on every redraw, recomposition or view
@@ -216,31 +267,35 @@ class BannerView @JvmOverloads constructor(
     ) {
         val placement = Placement(path = path, location = location)
 
-        Analytics.reportRender(
-            resolvedBidId = winner.resolvedBidId,
-            placement = placement
-        )
+        // A second setup replaces the pending impression: that banner never became viewable.
+        cancelPendingImpression()
+        val generation = ++setupGeneration
 
         this.load(winner.url) {
             listener(
                 onSuccess = { _, _ ->
-                    onImageLoadCallback?.invoke()
+                    if (generation == setupGeneration) {
+                        Analytics.reportRender(
+                            resolvedBidId = winner.resolvedBidId,
+                            placement = placement
+                        )
+                        onImageLoadCallback?.invoke()
+                        pendingImpression = {
+                            Analytics.reportImpressionPromoted(
+                                resolvedBidId = winner.resolvedBidId,
+                                placement = placement
+                            )
+                        }
+                        startWatching()
+                        checkViewability()
+                    }
                 },
                 onError = { _: ImageRequest, error: ErrorResult ->
+                    if (generation == setupGeneration) cancelPendingImpression()
                     onErrorCallback?.invoke(error.throwable)
                 }
             )
         }
-        // A second setup replaces the pending impression: that banner never reached the screen.
-        pendingImpression = {
-            Analytics.reportImpressionPromoted(
-                resolvedBidId = winner.resolvedBidId,
-                placement = placement
-            )
-        }
-        stopWatching()
-        startWatching()
-        post { reportIfOnScreen() }
         this.setOnClickListener {
             Analytics.reportClickPromoted(
                 resolvedBidId = winner.resolvedBidId,

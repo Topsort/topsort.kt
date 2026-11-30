@@ -1,0 +1,26 @@
+package com.topsort.analytics.banners
+
+import android.content.Context
+import android.graphics.drawable.ColorDrawable
+import coil.Coil
+import coil.ImageLoader
+import coil.decode.DataSource
+import coil.intercept.Interceptor
+import coil.request.ImageResult
+import coil.request.SuccessResult
+
+/**
+ * Makes every creative load, from memory, without the network. A banner reports its render and
+ * arms its impression only once the creative has loaded, and the stand-in URL in [bannerWinner]
+ * never does. Undo with [Coil.reset].
+ *
+ * The request still goes through Coil, so it still waits for the view to have a size: a view
+ * with no window has to be laid out by hand before its creative loads.
+ */
+internal fun loadEveryCreative(context: Context) {
+    val succeed = object : Interceptor {
+        override suspend fun intercept(chain: Interceptor.Chain): ImageResult =
+            SuccessResult(ColorDrawable(0), chain.request, DataSource.MEMORY)
+    }
+    Coil.setImageLoader(ImageLoader.Builder(context).components { add(succeed) }.build())
+}
