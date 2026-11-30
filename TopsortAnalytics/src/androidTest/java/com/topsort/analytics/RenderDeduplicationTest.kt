@@ -9,8 +9,8 @@ import org.junit.runner.RunWith
 
 /**
  * Render's counterpart to [ImpressionDeduplicationTest]. A render fires as soon as the ad enters
- * the view - immediately on [com.topsort.analytics.banners.BannerView.setup], well before the
- * on-screen-gated impression - so the same repeated-call shapes that motivated impression
+ * the view - once [com.topsort.analytics.banners.BannerView.setup] has loaded the creative, well
+ * before the viewability-gated impression - so the same repeated-call shapes that motivated impression
  * deduplication (INTE-2706: a recomposition or view rebind re-firing the beacon for a bid already
  * reported) apply here too, and are tracked separately in [ReportedRenderBids] so a render and an
  * impression for the same bid never consume each other's tracked-bid slot.

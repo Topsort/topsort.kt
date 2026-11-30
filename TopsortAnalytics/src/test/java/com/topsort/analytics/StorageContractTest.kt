@@ -20,6 +20,7 @@ class StorageContractTest {
     @Test
     fun `preference keys`() {
         assertThat(KEY_TOKEN).isEqualTo("KEY_TOKEN")
+        assertThat(KEY_REJECTED_TOKEN).isEqualTo("KEY_REJECTED_TOKEN")
         assertThat(KEY_SESSION_ID).isEqualTo("KEY_SESSION_ID")
         assertThat(KEY_RECORD).isEqualTo("KEY_RECORD_%d")
         assertThat(KEY_RECORD_PREFIX).isEqualTo("KEY_RECORD_")
