@@ -194,6 +194,25 @@ class BannerVisibilityInWindowTest {
         assertThat(reportedBids()).containsExactly("bid-already-visible")
     }
 
+    /**
+     * A banner drawn smaller than its layout, as a carousel page transformer scales its pages, is
+     * judged by what is drawn: fully on screen at 0.6 scale is all of it, not the 36% its layout
+     * size would make it.
+     */
+    @Test
+    fun a_scaled_banner_fully_on_screen_counts_as_fully_visible() {
+        scenario.onActivity {
+            bannerView.scaleX = 0.6f
+            bannerView.scaleY = 0.6f
+            bannerView.setup(bannerWinner("bid-scaled"), "/home", null) { _, _ -> }
+        }
+        scrollToBanner()
+        waitPastViewableSecond()
+
+        assertThat(fraction()).isCloseTo(1f, within(0.02f))
+        assertThat(reportedBids()).containsExactly("bid-scaled")
+    }
+
     /** Half the banner's area is the line: 40% on screen for a second is not viewable, 60% is. */
     @Test
     fun the_real_fraction_counts_only_a_banner_at_least_half_on_screen() {

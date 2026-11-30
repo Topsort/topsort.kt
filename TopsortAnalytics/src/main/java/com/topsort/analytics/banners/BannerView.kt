@@ -2,8 +2,10 @@ package com.topsort.analytics.banners
 
 import android.content.Context
 import android.graphics.Rect
+import android.graphics.RectF
 import android.util.AttributeSet
 import android.util.Log
+import android.view.View
 import android.view.ViewTreeObserver
 import android.widget.ImageView
 import androidx.annotation.VisibleForTesting
@@ -64,21 +66,39 @@ class BannerView @JvmOverloads constructor(
     private var viewableTimerRunning = false
 
     private val visibleRect = Rect()
+    private val drawnRect = RectF()
+
+    /**
+     * The banner's area as drawn: its size after its own and every ancestor's scale and rotation,
+     * the space [getGlobalVisibleRect] measures in. Positions do not change a size, so offsets
+     * and scrolling are left out.
+     */
+    private fun drawnArea(): Float {
+        drawnRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        var view: View? = this
+        while (view != null) {
+            view.matrix.mapRect(drawnRect)
+            view = view.parent as? View
+        }
+        return drawnRect.width() * drawnRect.height()
+    }
 
     /**
      * The fraction of the banner's area on screen, from 0 to 1: zero unless it is shown with
      * every ancestor in a visible window, otherwise the share not clipped away by an ancestor or
-     * the window. Occlusion by a sibling or another window is not detected. Replaceable in tests,
-     * where views have no window.
+     * the window, both measured as drawn, so a scaled banner is judged by what is on screen.
+     * Occlusion by a sibling or another window is not detected. Replaceable in tests, where views
+     * have no window.
      */
     @VisibleForTesting
     internal var visibleFraction: () -> Float = {
-        val area = width.toLong() * height
         val shown = isShown && windowVisibility == VISIBLE
-        if (!shown || area == 0L || !getGlobalVisibleRect(visibleRect)) {
+        val area = if (shown) drawnArea() else 0f
+        if (area <= 0f || !getGlobalVisibleRect(visibleRect)) {
             0f
         } else {
-            (visibleRect.width().toLong() * visibleRect.height() / area.toFloat()).coerceAtMost(1f)
+            // At most 1: the visible rect is rounded out to whole pixels.
+            (visibleRect.width().toLong() * visibleRect.height() / area).coerceAtMost(1f)
         }
     }
 
