@@ -51,6 +51,7 @@ internal class EventEmitterWorker(
             eventType = EventType.entries[eventTypeOrdinal]
         }
 
+        val sentWith = Cache.token
         val sendResult = try {
             sendCachedEvent() ?: return Result.success()
         } catch (e: JSONException) {
@@ -63,10 +64,20 @@ internal class EventEmitterWorker(
         return when (sendResult) {
             SendResult.SUCCESS -> {
                 Cache.deleteEvent(recordId)
+                // A token that was refused once and now works: the sweep goes back to draining the
+                // backlog instead of probing with one record.
+                Cache.acceptToken(sentWith)
                 Result.success()
             }
             SendResult.PERMANENT_FAILURE -> {
                 Cache.discard(recordId, DiscardReason.PERMANENTLY_REJECTED, "$eventType")
+                Result.failure()
+            }
+            // The credentials were refused, not the event. The record stays cached for a later
+            // sweep. Remembering the refused token is what keeps a revoked key that never changes
+            // from resending the whole backlog on every launch: the sweep sends one probe instead.
+            SendResult.AUTH_FAILURE -> {
+                Cache.rejectToken(sentWith)
                 Result.failure()
             }
             SendResult.TRANSIENT_FAILURE -> {
@@ -144,6 +155,17 @@ internal class EventEmitterWorker(
     private fun toSendResult(code: Int, message: String, eventType: String): SendResult {
         return when {
             code in 200..299 -> SendResult.SUCCESS
+            // 401 and 403 reject the API key, not the body. The same record goes through once
+            // setup() installs a valid key, so discarding it would turn a key problem into lost
+            // billable events.
+            code == 401 || code == 403 -> {
+                Log.e(
+                    TAG,
+                    "API key rejected reporting $eventType: $code $message. " +
+                        "Event kept; check the token passed to Analytics.setup()",
+                )
+                SendResult.AUTH_FAILURE
+            }
             // 429 and 408 say nothing about the body - the API is asking for the same request
             // later. Discarding either deletes a billable event because the server was busy.
             code in 400..499 && code != 408 && code != 429 -> {
@@ -160,6 +182,7 @@ internal class EventEmitterWorker(
     private enum class SendResult {
         SUCCESS,
         PERMANENT_FAILURE,
+        AUTH_FAILURE,
         TRANSIENT_FAILURE,
     }
 

@@ -6,6 +6,7 @@ internal const val PREFERENCES_NAME = "TOPSORT_EVENTS_CACHE"
 internal const val ENCRYPTED_PREFERENCES_NAME = "TOPSORT_EVENTS_CACHE_ENCRYPTED"
 
 internal const val KEY_TOKEN = "KEY_TOKEN"
+internal const val KEY_REJECTED_TOKEN = "KEY_REJECTED_TOKEN"
 internal const val KEY_SESSION_ID = "KEY_SESSION_ID"
 internal const val KEY_RECORD = "KEY_RECORD_%d"
 internal const val KEY_RECORD_PREFIX = "KEY_RECORD_"

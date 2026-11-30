@@ -83,6 +83,101 @@ class EventRecoveryTest {
         assertThat(fake.impressionsSent).hasSize(1)
     }
 
+    private fun setUpAgain() {
+        Analytics.setup(
+            EventPipelineHarness.application,
+            UserIdentity.of(EventPipelineHarness.OPAQUE_USER_ID),
+            EventPipelineHarness.TOKEN,
+        )
+    }
+
+    /**
+     * A revoked key that never changes must not resend the whole backlog on every launch: each
+     * event would get the same 401. The sweep sends one record as a probe instead.
+     */
+    @Test
+    fun a_sweep_resends_one_probe_while_the_token_is_the_one_that_got_a_401() {
+        setUpWith()
+        fake.scriptNext(401, 401, 401)
+        reportImpression("bid-revoked-1")
+        reportImpression("bid-revoked-2")
+        reportImpression("bid-revoked-3")
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(fake.impressionsSent).hasSize(3)
+
+        fake.scriptNext(401)
+        setUpAgain()
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent).hasSize(4)
+        assertThat(Cache.cachedRecordIds()).hasSize(3)
+    }
+
+    /**
+     * A 401 for a key that still works must not silence an install that keeps passing that key.
+     * The probe gets through, and the next sweep drains the rest.
+     */
+    @Test
+    fun a_probe_that_succeeds_resumes_draining_the_backlog() {
+        setUpWith()
+        fake.scriptNext(401, 401, 401)
+        reportImpression("bid-blip-1")
+        reportImpression("bid-blip-2")
+        reportImpression("bid-blip-3")
+        EventPipelineHarness.runPendingEventWork()
+
+        setUpAgain()
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(Cache.cachedRecordIds()).hasSize(2)
+
+        setUpAgain()
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent).hasSize(6)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    /**
+     * The capacity bound is enforced off the sweep's enumeration, so the sweep must still read the
+     * cache while the token is rejected. A pruned uninterpretable record is the observable proof.
+     */
+    @Test
+    fun a_sweep_still_reads_the_cache_while_the_token_is_rejected() {
+        setUpWith()
+        fake.scriptNext(401)
+        reportImpression("bid-revoked")
+        EventPipelineHarness.runPendingEventWork()
+        assertThat(Cache.isTokenRejected()).isTrue()
+        EventPipelineHarness.plantRawRecord(
+            recordId = 701,
+            json = """{"somethingElse":[{"occurredAt":"2026-08-20T10:00:00.000Z"}]}""",
+        )
+
+        fake.scriptNext(401)
+        setUpAgain()
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(Cache.cachedRecordIds()).doesNotContain(701L)
+    }
+
+    @Test
+    fun a_sweep_resends_after_setup_installs_a_different_token() {
+        setUpWith()
+        fake.scriptNext(401)
+        reportImpression("bid-rotated")
+        EventPipelineHarness.runPendingEventWork()
+
+        Analytics.setup(
+            EventPipelineHarness.application,
+            UserIdentity.of(EventPipelineHarness.OPAQUE_USER_ID),
+            "rotated-token",
+        )
+        EventPipelineHarness.runPendingEventWork()
+
+        assertThat(fake.impressionsSent).hasSize(2)
+        assertThat(Cache.pendingRecords(limit = 100)).isEmpty()
+    }
+
     /**
      * setup() is documented as callable again. Enqueueing is idempotent per record, so a second
      * sweep must not hand the same event to a second worker and deliver it twice - the events API

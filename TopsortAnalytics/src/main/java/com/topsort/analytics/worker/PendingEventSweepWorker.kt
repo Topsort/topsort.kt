@@ -65,7 +65,19 @@ internal class PendingEventSweepWorker(
         // unique name is what makes this safe. Idempotent, so it stays after the migration window.
         workManager.cancelUniqueWork(EMITTER_WORK_NAME)
 
-        val candidates = Cache.pendingRecords(MAX_RESEND_PER_SWEEP)
+        // Read the cache even when the token was rejected: pendingRecords is also where the
+        // capacity bound is enforced, and a revoked key is exactly when the backlog grows.
+        val candidates = Cache.pendingRecords(MAX_RESEND_PER_SWEEP).let {
+            if (Cache.isTokenRejected()) {
+                // The backlog would most likely get the same 401 again, so send only the oldest
+                // record. Without that probe nothing could ever clear the mark, and a 401 for a key
+                // that still works would silence an install that keeps passing the same key.
+                Log.i(TAG, "Token was rejected by the events API; resending one event as a probe")
+                it.take(1)
+            } else {
+                it
+            }
+        }
         if (candidates.isEmpty()) return
 
         Log.i(TAG, "Re-enqueueing ${candidates.size} undelivered cached event(s)")
