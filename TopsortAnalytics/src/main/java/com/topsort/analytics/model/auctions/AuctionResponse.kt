@@ -1,7 +1,10 @@
 package com.topsort.analytics.model.auctions
 
+import android.util.Log
 import com.topsort.analytics.core.getStringOrNull
 import org.json.JSONObject
+
+private const val LOG_TAG = "TopsortAnalytics"
 
 /**
  * Response from the Topsort auction API containing the results of one or more auctions.
@@ -76,8 +79,22 @@ data class AuctionResponse private constructor(
                     }
 
                     val array = json.getJSONArray("winners")
-                    val winners = (0 until array.length()).map {
-                        AuctionWinnerItem.fromJsonObject(array.getJSONObject(it))
+                    val winners = (0 until array.length()).mapNotNull {
+                        val winner = array.getJSONObject(it)
+                        // A type added to the API after this release must not fail the whole
+                        // response: drop that winner and keep the rest. Every other malformed
+                        // field still fails in AuctionWinnerItem.fromJsonObject.
+                        val type = winner.opt("type") as? String
+                        if (type != null && EntityType.fromValueOrNull(type) == null) {
+                            Log.w(
+                                LOG_TAG,
+                                "Skipping winner with unknown type '$type' " +
+                                    "(resolvedBidId=${winner.optString("resolvedBidId")})"
+                            )
+                            null
+                        } else {
+                            AuctionWinnerItem.fromJsonObject(winner)
+                        }
                     }
                     return AuctionResponseItem(
                         resultType = json.getString("resultType"),

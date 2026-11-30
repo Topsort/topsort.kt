@@ -1,11 +1,40 @@
 package com.topsort.analytics.model.auctions
 
+import android.util.Log
+import io.mockk.every
+import io.mockk.mockkStatic
+import io.mockk.unmockkAll
+import io.mockk.verify
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.json.JSONObject
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 
 class AuctionResponseTest {
+
+    // android.util.Log is a stub that throws under JVM unit tests.
+    @Before
+    fun mockLog() {
+        mockkStatic(Log::class)
+        every { Log.w(any<String>(), any<String>()) } returns 0
+    }
+
+    @After
+    fun unmockLog() = unmockkAll()
+
+    private fun winner(rank: Int, type: String, bidId: String? = "bid$rank") =
+        buildString {
+            append("""{"rank": $rank, "type": "$type", "id": "id$rank"""")
+            if (bidId != null) append(""", "resolvedBidId": "$bidId"""")
+            append("}")
+        }
+
+    private fun result(vararg winners: String) =
+        """{"resultType": "listings", "error": false, "winners": [${winners.joinToString(",")}]}"""
+
+    private fun response(vararg results: String) = """{"results": [${results.joinToString(",")}]}"""
 
     // ==================== Error handling tests ====================
 
@@ -271,5 +300,58 @@ class AuctionResponseTest {
         val winner2 = response.results[0].winners[1]
         assertThat(winner2.campaignId).isNull()
         assertThat(winner2.asset).isNull()
+    }
+
+    // ==================== Unknown winner type ====================
+
+    @Test
+    fun `unknown winner type is dropped and the known winner is kept`() {
+        val parsed = AuctionResponse.fromJson(
+            response(result(winner(1, "category"), winner(2, "product")))
+        )
+
+        val winners = parsed.results.single().winners
+        assertThat(winners).hasSize(1)
+        assertThat(winners[0].type).isEqualTo(EntityType.PRODUCT)
+        assertThat(winners[0].rank).isEqualTo(2)
+        assertThat(winners[0].resolvedBidId).isEqualTo("bid2")
+        verify { Log.w(any<String>(), match<String> { "category" in it && "bid1" in it }) }
+    }
+
+    @Test
+    fun `result whose only winner has an unknown type has no winners`() {
+        val parsed = AuctionResponse.fromJson(response(result(winner(1, "category"))))
+
+        assertThat(parsed.results.single().winners).isEmpty()
+    }
+
+    @Test
+    fun `other results are unaffected by an unknown winner type`() {
+        val parsed = AuctionResponse.fromJson(
+            response(
+                result(winner(1, "category")),
+                result(winner(1, "product"), winner(2, "brand")),
+            )
+        )
+
+        assertThat(parsed.results[0].winners).isEmpty()
+        assertThat(parsed.results[1].winners.map { it.type })
+            .containsExactly(EntityType.PRODUCT, EntityType.BRAND)
+        assertThat(parsed.results[1].winners.map { it.rank }).containsExactly(1, 2)
+    }
+
+    @Test
+    fun `winner missing resolvedBidId still throws DeserializationError`() {
+        assertThatThrownBy {
+            AuctionResponse.fromJson(response(result(winner(1, "product", bidId = null))))
+        }.isInstanceOf(AuctionError.DeserializationError::class.java)
+    }
+
+    @Test
+    fun `fromValueOrNull returns null for unknown and the entity for known`() {
+        assertThat(EntityType.fromValueOrNull("category")).isNull()
+        assertThat(EntityType.fromValueOrNull("url")).isEqualTo(EntityType.URL)
+        assertThatThrownBy { EntityType.fromValue("category") }
+            .isInstanceOf(IllegalArgumentException::class.java)
     }
 }
