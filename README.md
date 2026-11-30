@@ -495,9 +495,9 @@ launch if it keeps failing. Events are never dropped for being old. The only dro
 ## Error Handling
 
 Events the SDK gives up on are logged and dropped: rejected by the API with a 4xx (429 and 408
-are retried instead; 401 and 403 keep the event cached and stop sending until `Analytics.setup()`
-is called with a different API key, so fix the key and call `setup()` again. The backlog then drains
-at most 100 events per `setup()`, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
+are retried instead; 401 and 403 keep the event cached, and while the key stays rejected each
+`setup()` resends only the oldest one, so fix the key and call `setup()` again. Once a send succeeds
+the backlog drains at most 100 events per `setup()`, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
 form it can no longer read. To count that loss yourself, register a listener; it runs on
 the SDK's worker thread, so keep it quick and capture no `Context`:
 

@@ -51,10 +51,6 @@ internal class EventEmitterWorker(
             eventType = EventType.entries[eventTypeOrdinal]
         }
 
-        // The API already refused this token. Sending would only get the same answer, and the
-        // record stays cached until setup() installs a different one.
-        if (Cache.isTokenRejected()) return Result.failure()
-
         val sentWith = Cache.token
         val sendResult = try {
             sendCachedEvent() ?: return Result.success()
@@ -68,16 +64,18 @@ internal class EventEmitterWorker(
         return when (sendResult) {
             SendResult.SUCCESS -> {
                 Cache.deleteEvent(recordId)
+                // A token that was refused once and now works: the sweep goes back to draining the
+                // backlog instead of probing with one record.
+                Cache.acceptToken(sentWith)
                 Result.success()
             }
             SendResult.PERMANENT_FAILURE -> {
                 Cache.discard(recordId, DiscardReason.PERMANENTLY_REJECTED, "$eventType")
                 Result.failure()
             }
-            // The credentials were refused, not the event. The record stays cached and the sweep
-            // run by the next setup() re-enqueues it once that call installs a different token.
-            // Remembering the refused one is what keeps a revoked key that never changes from
-            // resending the whole backlog on every launch.
+            // The credentials were refused, not the event. The record stays cached for a later
+            // sweep. Remembering the refused token is what keeps a revoked key that never changes
+            // from resending the whole backlog on every launch: the sweep sends one probe instead.
             SendResult.AUTH_FAILURE -> {
                 Cache.rejectToken(sentWith)
                 Result.failure()

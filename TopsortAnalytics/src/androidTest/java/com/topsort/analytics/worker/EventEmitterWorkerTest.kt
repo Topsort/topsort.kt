@@ -235,19 +235,35 @@ class EventEmitterWorkerTest {
         assertThat(Cache.readPurchase(recordId)).isNull()
     }
 
+    /** A new event is still sent once while the token is rejected: that send is what can clear it. */
     @Test
-    fun doWork_does_not_resend_while_the_token_is_the_one_that_got_a_401() {
+    fun doWork_still_sends_while_the_token_is_the_one_that_got_a_401() {
         val first = Cache.storeImpression(getTestImpressionEvent())
         val second = Cache.storeImpression(getTestImpressionEvent())
         mockService.responseCode = 401
 
         buildWorker(buildInputData(first, EventType.Impression)).doWork()
         mockService.lastMethod = null
+        mockService.responseCode = 200
         val result = buildWorker(buildInputData(second, EventType.Impression)).doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(mockService.lastMethod).isNull()
-        assertThat(Cache.readImpression(second)).isNotNull
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+        assertThat(Cache.readImpression(second)).isNull()
+    }
+
+    @Test
+    fun a_2xx_with_the_rejected_token_clears_the_mark() {
+        val first = Cache.storeImpression(getTestImpressionEvent())
+        val second = Cache.storeImpression(getTestImpressionEvent())
+        mockService.responseCode = 401
+        buildWorker(buildInputData(first, EventType.Impression)).doWork()
+        assertThat(Cache.isTokenRejected()).isTrue()
+
+        mockService.responseCode = 200
+        buildWorker(buildInputData(second, EventType.Impression)).doWork()
+
+        assertThat(Cache.isTokenRejected()).isFalse()
     }
 
     @Test

@@ -58,9 +58,10 @@ internal object Cache {
         private set
 
     /**
-     * The token the events API last answered 401 or 403. While [token] still equals it there is
-     * nothing to gain from sending: the same credentials get the same answer. Persisted so the
-     * sweep run by a later launch can tell "same revoked key" from "key was replaced".
+     * The token the events API last answered 401 or 403. While [token] still equals it the sweep
+     * resends one record as a probe instead of the backlog: the same credentials most likely get
+     * the same answer. Persisted so the sweep run by a later launch can tell "same revoked key"
+     * from "key was replaced". Cleared by [acceptToken] once a send with it succeeds.
      */
     @Volatile
     private var rejectedToken: String? = null
@@ -202,6 +203,19 @@ internal object Cache {
     fun rejectToken(rejected: String) {
         rejectedToken = rejected
         preferences.edit().putString(KEY_REJECTED_TOKEN, rejected).commit()
+    }
+
+    /**
+     * Clears the rejected mark after the events API accepted [accepted]. A 401 or 403 is not proof
+     * the key is revoked - a gateway can answer one for a key that still works - and without this
+     * an app that passes the same key on every launch would stay silenced for good. Only clears a
+     * mark set for [accepted]: a mark for a different token says nothing about this one.
+     */
+    @Synchronized
+    fun acceptToken(accepted: String) {
+        if (rejectedToken != accepted) return
+        rejectedToken = null
+        preferences.edit().remove(KEY_REJECTED_TOKEN).commit()
     }
 
     private data class ResolvedIdentity(val opaqueUserId: String, val wasGenerated: Boolean)
