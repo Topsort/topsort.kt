@@ -110,10 +110,11 @@ interface TopsortAnalytics {
      * Reports a purchase event.
      *
      * @param items the list of purchased items. Each needs a non-empty productId, a quantity of at
-     * least 1 and a unitPrice. Items at exactly 0, such as gifts, are left out of the purchase. A
-     * purchase whose items are all at 0, or with any negative or missing price or another broken
-     * rule, is not reported: the reason is logged and [EventDiscardListener] hears it as
-     * [DiscardReason.INVALID_EVENT].
+     * least 1 and a unitPrice. An item that breaks one of these rules is left out and the rest of
+     * the purchase is sent: the reason is logged and [EventDiscardListener] hears it as
+     * [DiscardReason.INVALID_ITEM], with the number of items left out. Items at exactly 0, such as
+     * gifts, are left out silently. A purchase with no item left to send is not reported, and
+     * [EventDiscardListener] hears it as [DiscardReason.INVALID_EVENT].
      * @param id The marketplace assigned ID for the order
      * @param opaqueUserId The opaque user ID which allows correlating user activity.
      * @param occurredAt RFC3339 formatted timestamp including UTC offset. Defaults to DateTime() when null

@@ -113,7 +113,7 @@ data class PurchasedItem(
     val productId: String,
 
     /**
-     * Units purchased, at least 1. A purchase with any item below 1 is not reported.
+     * Units purchased, at least 1. An item below 1 is left out of the purchase.
      */
     @IntRange(from = 1) val quantity: Int,
 
@@ -121,9 +121,9 @@ data class PurchasedItem(
      * Price of a single item in the marketplace currency's major unit, not in cents.
      * Example: an item priced at $25 is sent as 25, not 2500.
      * This field is an Int, so fractional prices such as 25.35 cannot be sent exactly.
-     * Nullable in this SDK, but the API requires it. Items at exactly 0, such as gifts, are left
-     * out of the purchase; a purchase whose items are all at 0, or with any negative or missing
-     * price, is not reported.
+     * Nullable in this SDK, but the API requires it. Items at exactly 0, such as gifts, and items
+     * with a negative or missing price are left out of the purchase; a purchase with no item left
+     * above 0 is not reported.
      */
     @IntRange(from = 0) val unitPrice: Int? = null,
 
@@ -165,27 +165,47 @@ data class PurchasedItem(
 }
 
 /**
- * Every rule in [items] the events API enforces with a 400, one message per broken field, or an
- * empty list when the purchase can be sent. A single bad item fails the whole purchase server-side,
- * so the caller drops the purchase rather than sending it. Items at unitPrice 0 (gifts) are not
- * checked here: the caller leaves them out of the purchase, which is only rejected when nothing
- * with a price is left.
+ * The items of a purchase sorted by what the SDK does with them: [sendable] items are sent, [gifts]
+ * at unitPrice 0 are left out silently, and the [invalidCount] items that break a rule are left out
+ * and reported, with one message per broken field in [errors].
  */
-internal fun purchaseItemErrors(items: List<PurchasedItem>): List<String> {
-    if (items.isEmpty()) return listOf("items must not be empty")
-    if (items.all { it.unitPrice == 0 }) return listOf("total price is zero: every item has unitPrice 0")
-    return items.withIndex().filter { it.value.unitPrice != 0 }.flatMap { (index, item) ->
-        val prefix = "items[$index] (${item.productId})"
-        listOfNotNull(
-            "$prefix: productId must not be empty".takeIf { item.productId.isEmpty() },
-            "$prefix: quantity must be at least 1, was ${item.quantity}".takeIf { item.quantity < 1 },
+internal class CheckedPurchaseItems(
+    val sendable: List<PurchasedItem>,
+    val gifts: List<PurchasedItem>,
+    val invalidCount: Int,
+    val errors: List<String>,
+)
+
+/**
+ * Sorts [items] by the rules the events API enforces with a 400. A single bad item fails the whole
+ * purchase server-side, so the caller leaves bad items out and sends the rest. An item is checked
+ * before its price is looked at, so a gift that breaks a rule counts as invalid, not as a gift.
+ */
+internal fun checkPurchaseItems(items: List<PurchasedItem>): CheckedPurchaseItems {
+    val sendable = mutableListOf<PurchasedItem>()
+    val gifts = mutableListOf<PurchasedItem>()
+    val errors = mutableListOf<String>()
+    var invalidCount = 0
+    items.forEachIndexed { index, item ->
+        val itemErrors = listOfNotNull(
+            "productId must not be empty".takeIf { item.productId.isEmpty() },
+            "quantity must be at least 1, was ${item.quantity}".takeIf { item.quantity < 1 },
             when {
-                item.unitPrice == null -> "$prefix: unitPrice is required"
-                item.unitPrice <= 0 -> "$prefix: unitPrice must be greater than 0, was ${item.unitPrice}"
+                item.unitPrice == null -> "unitPrice is required"
+                item.unitPrice < 0 -> "unitPrice must not be negative, was ${item.unitPrice}"
                 else -> null
             },
         )
+        when {
+            itemErrors.isNotEmpty() -> {
+                invalidCount++
+                itemErrors.mapTo(errors) { "items[$index] (${item.productId}): $it" }
+            }
+            item.unitPrice == 0 -> gifts += item
+            else -> sendable += item
+        }
     }
+    return CheckedPurchaseItems(sendable, gifts, invalidCount, errors)
 }
 
 internal data class PurchaseEventResponse(
