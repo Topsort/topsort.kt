@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import com.topsort.analytics.core.eventNow
 import com.topsort.analytics.core.randomId
 import com.topsort.analytics.model.Channel
+import com.topsort.analytics.model.checkPurchaseItems
 import com.topsort.analytics.model.Click
 import com.topsort.analytics.model.ClickEvent
 import com.topsort.analytics.model.ClickType
@@ -26,7 +27,6 @@ import com.topsort.analytics.model.Placement
 import com.topsort.analytics.model.Purchase
 import com.topsort.analytics.model.PurchaseEvent
 import com.topsort.analytics.model.PurchasedItem
-import com.topsort.analytics.model.purchaseItemErrors
 import com.topsort.analytics.model.Render
 import com.topsort.analytics.model.RenderEvent
 import com.topsort.analytics.model.Session
@@ -315,9 +315,13 @@ object Analytics : TopsortAnalytics {
         }
 
         // The API fails the whole purchase on one bad item, and a 400 is never retried, so sending
-        // it would only lose it later and out of sight. Lose it here, where the log can say why.
-        val errors = purchaseItemErrors(items)
-        if (errors.isNotEmpty()) {
+        // a bad item would lose the whole purchase later and out of sight. Leave the bad items out
+        // here, where the log can say why, and send the rest.
+        val checked = checkPurchaseItems(items)
+        if (checked.sendable.isEmpty()) {
+            val errors = checked.errors.ifEmpty {
+                listOf(if (items.isEmpty()) "items must not be empty" else "no item has a unitPrice above 0")
+            }
             Cache.discardUnstored(
                 DiscardReason.INVALID_EVENT,
                 "purchase $id not reported: ${errors.joinToString("; ")}",
@@ -327,12 +331,11 @@ object Analytics : TopsortAnalytics {
 
         // The API rejects an item at 0, but a gift line is part of a real purchase: leave it out
         // and send the rest. That is not a discard, so the listener does not hear it.
-        val (pricedItems, freeItems) = items.partition { it.unitPrice != 0 }
-        if (freeItems.isNotEmpty()) {
+        if (checked.gifts.isNotEmpty()) {
             Log.d(
                 LOG_TAG,
-                "purchase $id: left out ${freeItems.size} item(s) at unitPrice 0: " +
-                    freeItems.joinToString { it.productId },
+                "purchase $id: left out ${checked.gifts.size} item(s) at unitPrice 0: " +
+                    checked.gifts.joinToString { it.productId },
             )
         }
 
@@ -340,7 +343,7 @@ object Analytics : TopsortAnalytics {
             purchases = listOf(
                 Purchase(
                     id = id,
-                    items = pricedItems,
+                    items = checked.sendable,
                     occurredAt = occurredAt ?: eventNow(),
                     opaqueUserId = resolveOpaqueUserId(opaqueUserId),
                     deviceType = deviceType,
@@ -352,6 +355,14 @@ object Analytics : TopsortAnalytics {
 
         val recordId = Cache.storePurchase(purchaseEvent)
         enqueueReportedEvent(recordId, EventType.Purchase)
+
+        if (checked.invalidCount > 0) {
+            Cache.discardUnstored(
+                DiscardReason.INVALID_ITEM,
+                "purchase $id: left out ${checked.invalidCount} item(s): ${checked.errors.joinToString("; ")}",
+                count = checked.invalidCount,
+            )
+        }
     }
 
     override fun reportPageView(
