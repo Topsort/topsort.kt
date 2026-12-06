@@ -201,7 +201,7 @@ dependencies {
 // One coverage number for the whole library: Kover sees only the JVM unit tests, so the event
 // pipeline looked uncovered when its tests are instrumented. AGP writes JaCoCo execution data for
 // both test kinds (debug only; the release AAR is untouched) and this merges them.
-jacoco { toolVersion = '0.8.13' }
+jacoco { toolVersion = '0.8.16' }
 
 // The release unit-test task is instrumented by the jacoco plugin too, for nothing.
 tasks.matching { it.name == 'testReleaseUnitTest' }.configureEach { jacoco.enabled = false }
