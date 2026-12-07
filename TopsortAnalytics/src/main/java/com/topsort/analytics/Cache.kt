@@ -468,12 +468,13 @@ internal object Cache {
     }
 
     /**
-     * [discard] for an event rejected before it was ever stored, so there is no record to delete.
-     * Routed through here anyway so the listener and the log hear about it like any other loss.
+     * [discard] for an event, or [count] items of one, rejected before it was ever stored, so there
+     * is no record to delete. Routed through here anyway so the listener and the log hear about it
+     * like any other loss.
      */
-    fun discardUnstored(reason: DiscardReason, detail: String) {
-        Log.e(TAG, "Discarding unstored event: $reason ($detail)")
-        notifyDiscarded(reason, 1)
+    fun discardUnstored(reason: DiscardReason, detail: String, count: Int = 1) {
+        Log.e(TAG, "Discarding unstored data: $reason ($detail)")
+        notifyDiscarded(reason, count)
     }
 
     /** [discard] for a batch, in one editor rather than one synchronous write per record. */

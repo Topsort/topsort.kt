@@ -231,7 +231,13 @@ Analytics.reportPurchase(
 )
 ```
 
-Every item needs a non-empty `productId`, a `quantity` of at least 1 and a `unitPrice`. Items at exactly 0, such as gifts, are left out and the rest of the purchase is sent. A purchase whose items are all at 0, or with any negative or missing price, is not reported, and neither is one that breaks another rule. The API would reject the whole purchase, so the SDK checks first: an invalid purchase is not sent, the reason is logged, and an `EventDiscardListener` hears about it as `DiscardReason.INVALID_EVENT`. That call runs on the thread that called `reportPurchase`, which may be the main thread, so keep the listener quick.
+Every item needs a non-empty `productId`, a `quantity` of at least 1 and a `unitPrice` of 0 or more. The API rejects a whole purchase when one of its items breaks a rule, so the SDK checks each item first:
+
+* An item that breaks a rule is left out and the rest of the purchase is sent. The reason is logged, naming the item and the field, and an `EventDiscardListener` hears `DiscardReason.INVALID_ITEM` with the number of items left out.
+* An item at exactly 0, such as a gift, is left out without telling the listener.
+* When no item is left to send, the purchase is not reported, and the listener hears `DiscardReason.INVALID_EVENT` with a count of 1.
+
+Both calls run on the thread that called `reportPurchase`, which may be the main thread, so keep the listener quick.
 
 Always set `unitPrice`. It is the price of a single item in major units of your marketplace currency, not cents: an item priced at $25 is sent as `25`, not `2500`. In 4.1.0 it is an `Int`, so only whole amounts can be sent. Topsort attributes the purchase from the shopper's earlier clicks and impressions, so a purchase carries no bid id.
 
@@ -517,6 +523,8 @@ Analytics.eventDiscardListener = EventDiscardListener { reason, count ->
     metrics.increment("topsort.events.discarded", count, "reason" to reason.name)
 }
 ```
+
+For `DiscardReason.INVALID_ITEM` the count is purchase items left out of a purchase that was still sent, not events. See "Purchases".
 
 The SDK uses `AuctionError` sealed class for auction errors:
 

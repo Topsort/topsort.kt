@@ -24,23 +24,32 @@ enum class DiscardReason {
 
     /**
      * Rejected when reported, before it was cached, because the API would reject it with a 400:
-     * for example a purchase item with no unitPrice, a negative unitPrice or a quantity below 1, or
-     * a purchase whose items are all at unitPrice 0. The log names the field.
+     * a purchase with no item left to send once [INVALID_ITEM] items and items at unitPrice 0 are
+     * left out. The log names the field.
      */
     INVALID_EVENT,
+
+    /**
+     * Items left out of a purchase when it was reported, because the API would reject the whole
+     * purchase for them with a 400: an empty productId, a quantity below 1, or a missing or
+     * negative unitPrice. The rest of the purchase is still sent. The count is the number of items
+     * left out, not of events, and the log names each item and field.
+     */
+    INVALID_ITEM,
 }
 
 /**
- * Notified when the SDK discards events it will never deliver. Every discard is data the
- * marketplace will not see, so a host that wants to know about loss - a metric, a crash-reporter
- * breadcrumb - registers one via [Analytics.eventDiscardListener].
+ * Notified when the SDK discards events, or items of an event, it will never deliver. Every
+ * discard is data the marketplace will not see, so a host that wants to know about loss - a metric,
+ * a crash-reporter breadcrumb - registers one via [Analytics.eventDiscardListener].
  *
- * Called on the SDK's worker thread, ahead of the work it was doing, so keep it quick. The one
- * exception is [DiscardReason.INVALID_EVENT], which is reported on the thread that called the
- * report method, before it returns. Held for the life of the process: capture no Activity or
- * Context, and set the listener to null to unregister. Exceptions thrown from it are logged and
- * swallowed.
+ * Called on the SDK's worker thread, ahead of the work it was doing, so keep it quick. The
+ * exceptions are [DiscardReason.INVALID_EVENT] and [DiscardReason.INVALID_ITEM], which are reported
+ * on the thread that called the report method, before it returns. Held for the life of the process:
+ * capture no Activity or Context, and set the listener to null to unregister. Exceptions thrown
+ * from it are logged and swallowed.
  */
 fun interface EventDiscardListener {
+    /** [count] is a number of events, except for [DiscardReason.INVALID_ITEM], where it is items. */
     fun onEventsDiscarded(reason: DiscardReason, count: Int)
 }
