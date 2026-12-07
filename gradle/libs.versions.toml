@@ -24,7 +24,7 @@ kotlinx-coroutines     = "1.11.0"
 mockk                  = "1.14.13"
 robolectric            = "4.18.1"
 bcv                    = "0.18.2"
-kover                  = "0.9.8"
+kover                  = "0.9.11"
 dokka                  = "2.3.0"
 
 [libraries]
