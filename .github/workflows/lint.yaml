@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   detekt:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
 
     steps:

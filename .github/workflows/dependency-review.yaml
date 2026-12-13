@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   review:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       # Waits for the PR's graph to be submitted by "Dependency submission" before comparing.
