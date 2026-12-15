@@ -69,20 +69,55 @@ class AnalyticsReportPurchaseTest {
     }
 
     @Test
-    fun `a purchase with an invalid item is not cached and is reported as invalid`() {
+    fun `invalid items are left out, the rest is cached, and the items are reported`() {
+        val stored = slot<PurchaseEvent>()
+        every { Cache.storePurchase(capture(stored)) } returns 1L
+
         Analytics.reportPurchase(
             items = listOf(
                 PurchasedItem(productId = "p1", quantity = 1, unitPrice = 25),
                 PurchasedItem(productId = "p2", quantity = 0, unitPrice = 25),
+                PurchasedItem(productId = "p3", quantity = 1),
+                PurchasedItem(productId = "gift", quantity = 1, unitPrice = 0),
+            ),
+            id = "order-1",
+        )
+
+        assertThat(stored.captured.purchases.single().items.map { it.productId }).containsExactly("p1")
+        verify(exactly = 1) { listener.onEventsDiscarded(DiscardReason.INVALID_ITEM, 2) }
+        verify(exactly = 0) { listener.onEventsDiscarded(DiscardReason.INVALID_EVENT, any()) }
+        verify {
+            Log.e(
+                any<String>(),
+                match { it.contains("order-1") && it.contains("items[1] (p2): quantity") && it.contains("items[2] (p3)") },
+            )
+        }
+    }
+
+    @Test
+    fun `a purchase whose items are all invalid is not cached and is reported as one invalid event`() {
+        Analytics.reportPurchase(
+            items = listOf(
+                PurchasedItem(productId = "p1", quantity = 0, unitPrice = 25),
+                PurchasedItem(productId = "gift", quantity = 1, unitPrice = 0),
             ),
             id = "order-1",
         )
 
         verify(exactly = 0) { Cache.storePurchase(any()) }
         verify(exactly = 1) { listener.onEventsDiscarded(DiscardReason.INVALID_EVENT, 1) }
+        verify(exactly = 0) { listener.onEventsDiscarded(DiscardReason.INVALID_ITEM, any()) }
         verify {
-            Log.e(any<String>(), match { it.contains("order-1") && it.contains("items[1] (p2): quantity") })
+            Log.e(any<String>(), match { it.contains("order-1") && it.contains("items[0] (p1): quantity") })
         }
+    }
+
+    @Test
+    fun `an empty purchase is not cached`() {
+        Analytics.reportPurchase(items = emptyList(), id = "order-1")
+
+        verify(exactly = 0) { Cache.storePurchase(any()) }
+        verify(exactly = 1) { listener.onEventsDiscarded(DiscardReason.INVALID_EVENT, 1) }
     }
 
     @Test
