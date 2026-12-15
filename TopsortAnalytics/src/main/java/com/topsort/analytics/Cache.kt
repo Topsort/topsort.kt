@@ -42,7 +42,7 @@ internal object Cache {
     private lateinit var applicationContext: Context
 
     // Volatile because initialize() reassigns these from WorkManager threads while other threads
-    // read them. Per-record work units run in parallel, so there is no longer a single-worker
+    // read them. The delivery and sweep workers run in parallel, so there is no single-worker
     // invariant making that safe.
     @Volatile
     private lateinit var preferences: SharedPreferences
@@ -73,6 +73,14 @@ internal object Cache {
      */
     private val rejectedTokenLock = Any()
 
+    /**
+     * Serialises [pendingRecords]. The sweep and the delivery worker can enumerate at once, and
+     * both would evict the same excess records and report them twice. Not the Cache monitor, for
+     * the reason [rejectedTokenLock] is not: enumeration decrypts every record, and storeEvent
+     * takes the monitor on the host's UI thread.
+     */
+    private val enumerationLock = Any()
+
     @Volatile
     private var opaqueUserId: String = ""
 
@@ -84,8 +92,8 @@ internal object Cache {
      * Synchronized for the same reason [setup] and [storeEvent] are, and it matters more than it
      * looks: this is the one mutator reached from WorkManager threads, via EventEmitterWorker's
      * init block. Under the old shared work chain at most one worker existed at a time, so an
-     * unguarded initialize() could not interleave with anything. Per-record work units remove that
-     * accident, and without the monitor a worker re-reading identity from disk can land in the
+     * unguarded initialize() could not interleave with anything. The delivery and sweep workers run
+     * side by side, and without the monitor a worker re-reading identity from disk can land in the
      * middle of a setup() that has already decided a different one, leaving the in-memory id blank
      * while disk holds the real one.
      *
@@ -96,8 +104,8 @@ internal object Cache {
         // Once per process. Without this guard every worker construction re-runs
         // MasterKeys.getOrCreate + EncryptedSharedPreferences.create + the migration check while
         // holding the monitor that storeEvent also needs - and storeEvent is reached from
-        // report*() on the host's UI thread. Per-record work units mean several workers can be
-        // constructed at once, so a burst serialised that keystore cost in front of the UI thread.
+        // report*() on the host's UI thread. Several workers can be constructed at once (legacy
+        // per-record units still queued after an upgrade, the delivery unit, the sweep), so a burst serialised that keystore cost in front of the UI thread.
         // Under the old shared chain only one worker existed at a time and initialize took no lock,
         // so the cost was never on anyone's critical path.
         if (::preferences.isInitialized) return
@@ -341,7 +349,7 @@ internal object Cache {
      * never delivered. Each record is read and parsed exactly once - the event type and the
      * timestamp both come out of that single pass, because reading a record decrypts it.
      *
-     * [limit] bounds how many records are parsed and re-enqueued per sweep. It does NOT bound
+     * [limit] bounds how many records are parsed and returned per call. It does NOT bound
      * decryption: enumeration goes through the preferences map, and an encrypted store decrypts
      * every entry to build it, so the read cost is proportional to the whole backlog regardless of
      * this value. Measured at ~73ms for 200 records on a mid-range device, and it scales with the
@@ -362,7 +370,7 @@ internal object Cache {
     fun pendingRecordsForTest(limit: Int, capacity: Int): List<PendingRecord> =
         pendingRecords(limit, capacity)
 
-    private fun pendingRecords(limit: Int, capacity: Int): List<PendingRecord> {
+    private fun pendingRecords(limit: Int, capacity: Int): List<PendingRecord> = synchronized(enumerationLock) {
         val all = try {
             cachedRecordIds()
         } catch (e: Exception) {
@@ -476,12 +484,32 @@ internal object Cache {
         notifyDiscarded(reason, 1)
     }
 
-    /** [discard] for a batch, in one editor rather than one synchronous write per record. */
-    fun discardAll(recordIds: Collection<Long>, reason: DiscardReason) {
+    /**
+     * [discard] for a batch, in one editor rather than one synchronous write per record. [count] is
+     * the number of events the records held, for a caller that knows it.
+     */
+    fun discardAll(recordIds: Collection<Long>, reason: DiscardReason, count: Int = recordIds.size) {
         if (recordIds.isEmpty()) return
         Log.e(TAG, "Discarding ${recordIds.size} record(s): $reason - ids=$recordIds")
         deleteEvents(recordIds)
-        notifyDiscarded(reason, recordIds.size)
+        notifyDiscarded(reason, count)
+    }
+
+    /**
+     * [discardAll] for the [count] events a 400 rejected out of a batch: [removed] records held
+     * nothing else, and each of [rewritten] keeps only the events that were not rejected. One
+     * editor, so a record never loses its rejected events without the rest being kept. A record
+     * already gone is not written back: whoever removed it has accounted for it.
+     */
+    fun discardRejected(removed: Collection<Long>, rewritten: Map<Long, String>, count: Int) {
+        Log.e(TAG, "Discarding $count rejected event(s): removed=$removed rewritten=${rewritten.keys}")
+        val editor = preferences.edit()
+        removed.forEach { editor.remove(recordKey(it)) }
+        rewritten.forEach { (recordId, json) ->
+            if (preferences.contains(recordKey(recordId))) editor.putString(recordKey(recordId), json)
+        }
+        editor.commit()
+        notifyDiscarded(DiscardReason.PERMANENTLY_REJECTED, count)
     }
 
     @Suppress("TooGenericExceptionCaught")

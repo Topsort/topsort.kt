@@ -22,6 +22,6 @@ internal val EVENT_TYPE_BY_JSON_KEY = mapOf(
 )
 
 internal const val EMITTER_WORK_NAME = "TopsortAnalyticsReporter"
+internal const val EMITTER_BATCH_WORK_NAME = "TopsortAnalyticsReporter-batch"
 internal const val EXTRA_RECORD_ID = "EXTRA_RECORD_ID"
-internal const val EXTRA_EVENT_TYPE = "EXTRA_EVENT_TYPE"
 internal const val SWEEP_WORK_NAME = "TopsortAnalyticsPendingSweep"

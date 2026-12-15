@@ -2,31 +2,30 @@ package com.topsort.analytics.worker
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.Configuration
 import androidx.work.Data
 import androidx.work.ListenableWorker
+import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.topsort.analytics.Analytics
 import com.topsort.analytics.Cache
 import com.topsort.analytics.DiscardReason
-import com.topsort.analytics.EXTRA_EVENT_TYPE
 import com.topsort.analytics.EXTRA_RECORD_ID
 import com.topsort.analytics.EventDiscardListener
 import com.topsort.analytics.UserIdentity
 import com.topsort.analytics.core.HttpResponse
+import com.topsort.analytics.getImpressionPromoted
 import com.topsort.analytics.getTestClickEvent
 import com.topsort.analytics.getTestImpressionEvent
 import com.topsort.analytics.getTestPageViewEvent
 import com.topsort.analytics.getTestPurchaseEvent
 import com.topsort.analytics.getTestRenderEvent
-import com.topsort.analytics.model.ClickEvent
 import com.topsort.analytics.model.Event
-import com.topsort.analytics.model.EventType
 import com.topsort.analytics.model.ImpressionEvent
-import com.topsort.analytics.model.PageViewEvent
-import com.topsort.analytics.model.PurchaseEvent
-import com.topsort.analytics.model.RenderEvent
 import com.topsort.analytics.service.TopsortAnalyticsHttpService
 import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -37,240 +36,261 @@ class EventEmitterWorkerTest {
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private lateinit var mockService: MockAnalyticsService
+    private val discards = mutableListOf<Pair<DiscardReason, Int>>()
 
     @Before
     fun setup() {
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        Cache.setup(context, UserIdentity.of("test-user"), "test-token")
+        Cache.clearForTests()
         Cache.setup(context, UserIdentity.of("test-user"), "test-token")
         mockService = MockAnalyticsService()
         TopsortAnalyticsHttpService.setMockService(mockService)
+        Analytics.eventDiscardListener = EventDiscardListener { reason, count -> discards += reason to count }
     }
 
     @After
     fun teardown() {
         Analytics.eventDiscardListener = null
         TopsortAnalyticsHttpService.resetToDefaultService()
-        // The 5xx and exception tests deliberately leave their record cached - that is the
-        // assertion. Without this the class finishes having written undelivered records and an
-        // advanced id counter into the real store, and the next class either happens to clear it
-        // or happens not to care. Isolation by coincidence, and it breaks order-dependently.
+        // The 5xx and exception tests deliberately leave records cached - that is the assertion.
+        // Without this the class finishes having written undelivered records and an advanced id
+        // counter into the real store, and the next class either happens to clear it or not.
         Cache.clearForTests()
     }
 
-    // ==================== Invalid input tests ====================
+    // ==================== Batching ====================
 
     @Test
-    fun doWork_with_invalid_record_id_returns_success() {
-        val inputData = Data.Builder()
-            .putLong(EXTRA_RECORD_ID, -1)
-            .putInt(EXTRA_EVENT_TYPE, EventType.Impression.ordinal)
-            .build()
-
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Asserts nothing was sent. Note this does NOT pin the recordId < 0 clause of the input
-        // guard: with a negative id, removing that clause just falls through to the record-absent
-        // branch, which also sends nothing and also returns success. Verified by deleting the
-        // clause - this test still passes. The clause is defensive and unobservable from here; what
-        // this test does pin is that a negative id never reaches the wire.
-        assertThat(mockService.lastMethod).isNull()
+    fun an_empty_cache_sends_nothing() {
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).isEmpty()
     }
 
     @Test
-    fun doWork_with_invalid_event_type_returns_success() {
-        val inputData = Data.Builder()
-            .putLong(EXTRA_RECORD_ID, 1)
-            .putInt(EXTRA_EVENT_TYPE, -1)
-            .build()
+    fun every_event_type_goes_out_in_one_request_and_is_deleted() {
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeClick(getTestClickEvent())
+        Cache.storePurchase(getTestPurchaseEvent())
+        Cache.storePageView(getTestPageViewEvent())
+        Cache.storeRender(getTestRenderEvent())
 
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
+        val result = buildWorker().doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(mockService.sent.single().keys().asSequence().toSet())
+            .containsExactlyInAnyOrder("impressions", "clicks", "purchases", "pageviews", "renders")
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).isEmpty()
     }
 
     @Test
-    fun doWork_with_missing_data_returns_success() {
-        val inputData = Data.Builder().build()
+    fun a_type_past_50_events_is_split_across_requests_in_order() {
+        val stored = (1..60).map { getTestImpressionEvent().also(Cache::storeImpression).impressions.single().id }
 
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
+        buildWorker().doWork()
 
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.map { it.getJSONArray("impressions").length() }).containsExactly(50, 10)
+        assertThat(sentImpressionIds()).containsExactlyElementsOf(stored)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
     @Test
-    fun doWork_with_out_of_range_event_type_ordinal_returns_success() {
-        val inputData = Data.Builder()
-            .putLong(EXTRA_RECORD_ID, 1)
-            .putInt(EXTRA_EVENT_TYPE, 999) // Out of range
-            .build()
+    fun a_unit_enqueued_per_record_by_an_earlier_version_sends_nothing_itself() {
+        Cache.storeImpression(getTestImpressionEvent())
+        val legacy = Data.Builder().putLong(EXTRA_RECORD_ID, 1).putInt("EXTRA_EVENT_TYPE", 0).build()
 
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
+        val result = buildWorker(legacy).doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).isEmpty()
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
     }
 
-    // ==================== Impression tests ====================
+    // ==================== Rejections ====================
 
     @Test
-    fun doWork_impression_success_deletes_event_from_cache() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.responseCode = 200
+    fun a_4xx_that_lists_no_failures_discards_the_whole_batch_counted_in_events() {
+        Cache.storeImpression(ImpressionEvent(impressions = listOf(getImpressionPromoted(), getImpressionPromoted())))
+        Cache.storeClick(getTestClickEvent())
+        mockService.script(400)
 
-        val inputData = buildInputData(recordId, EventType.Impression)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
+        val result = buildWorker().doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readImpression(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 3)
     }
 
     @Test
-    fun doWork_impression_4xx_error_returns_failure_and_deletes_event() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.responseCode = 400
+    fun a_400_that_lists_failures_discards_only_those_and_resends_the_rest() {
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeClick(getTestClickEvent())
+        mockService.script(400, failures("impressions" to listOf(1)))
 
-        val inputData = buildInputData(recordId, EventType.Impression)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
+        val result = buildWorker().doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(2)
+        val resent = mockService.sent[1]
+        assertThat(resent.getJSONArray("impressions").length()).isEqualTo(1)
+        assertThat(resent.getJSONArray("impressions").getJSONObject(0).getString("id"))
+            .isEqualTo(mockService.sent[0].getJSONArray("impressions").getJSONObject(0).getString("id"))
+        assertThat(resent.has("clicks")).isTrue()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 1)
+    }
+
+    @Test
+    fun a_record_with_some_events_rejected_keeps_the_others() {
+        Cache.storeImpression(
+            ImpressionEvent(impressions = listOf(getImpressionPromoted(), getImpressionPromoted(), getImpressionPromoted())),
+        )
+        mockService.script(400, failures("impressions" to listOf(0, 2)))
+        mockService.script(503)
+
+        val result = buildWorker().doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
+        val kept = Cache.readImpression(Cache.cachedRecordIds().single())!!.impressions
+        assertThat(kept.map { it.id })
+            .containsExactly(mockService.sent[0].getJSONArray("impressions").getJSONObject(1).getString("id"))
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 2)
+    }
+
+    @Test
+    fun a_resend_rejected_again_discards_again_until_it_goes_through() {
+        repeat(3) { Cache.storeImpression(getTestImpressionEvent()) }
+        mockService.script(400, failures("impressions" to listOf(0)))
+        mockService.script(400, failures("impressions" to listOf(1)))
+
+        buildWorker().doWork()
+
+        assertThat(mockService.sent.map { it.getJSONArray("impressions").length() }).containsExactly(3, 2, 1)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(
+            DiscardReason.PERMANENTLY_REJECTED to 1,
+            DiscardReason.PERMANENTLY_REJECTED to 1,
+        )
+    }
+
+    @Test
+    fun failures_that_do_not_describe_the_body_discard_the_whole_batch() {
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(400, failures("impressions" to listOf(5)))
+
+        buildWorker().doWork()
+
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 2)
+    }
+
+    @Test
+    fun a_throwing_listener_does_not_stop_the_discard() {
+        Analytics.eventDiscardListener = EventDiscardListener { _, _ -> error("host bug") }
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(400)
+
+        val result = buildWorker().doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    // ==================== Transient failures ====================
+
+    @Test
+    fun a_5xx_retries_and_keeps_the_batch() = assertRetriesAndKeeps(500)
+
+    @Test
+    fun a_429_retries_and_keeps_the_batch() = assertRetriesAndKeeps(429)
+
+    @Test
+    fun a_408_retries_and_keeps_the_batch() = assertRetriesAndKeeps(408)
+
+    @Test
+    fun a_5xx_on_the_last_attempt_returns_failure_and_keeps_the_batch() {
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(500)
+
+        val result = buildWorker(attempt = 4).doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readImpression(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
     }
 
     @Test
-    fun doWork_impression_5xx_error_returns_retry() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.responseCode = 500
+    fun an_exception_retries_and_keeps_the_batch() {
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.shouldThrowException = true
 
-        val inputData = buildInputData(recordId, EventType.Impression)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        // Event should NOT be deleted on transient failure
-        assertThat(Cache.readImpression(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.retry())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
     }
 
-    @Test
-    fun doWork_impression_429_returns_retry_and_keeps_event() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.responseCode = 429
-
-        val result = buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readImpression(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
-    }
+    // ==================== Rejected token ====================
 
     @Test
-    fun doWork_impression_408_returns_retry_and_keeps_event() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.responseCode = 408
-
-        val result = buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readImpression(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
-    }
+    fun a_401_returns_failure_and_keeps_the_batch_without_discard() = assertAuthFailureKeeps(401)
 
     @Test
-    fun doWork_5xx_before_the_last_attempt_still_retries() {
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 500
-
-        val result = buildWorker(buildInputData(recordId, EventType.Impression), attempt = 3).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-    }
+    fun a_403_returns_failure_and_keeps_the_batch_without_discard() = assertAuthFailureKeeps(403)
 
     @Test
-    fun doWork_5xx_on_the_last_attempt_returns_failure_and_keeps_event() {
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 500
-
-        val result = buildWorker(buildInputData(recordId, EventType.Impression), attempt = 4).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        // Left for the next sweep, not discarded.
-        assertThat(Cache.readImpression(recordId)).isNotNull
-    }
-
-    @Test
-    fun doWork_401_returns_failure_and_keeps_event_without_discard() {
-        assertAuthFailureKeepsEvent(401)
-    }
-
-    @Test
-    fun doWork_403_returns_failure_and_keeps_event_without_discard() {
-        assertAuthFailureKeepsEvent(403)
-    }
-
-    @Test
-    fun doWork_after_401_sends_and_deletes_event_once_the_token_changes() {
-        val recordId = Cache.storePurchase(getTestPurchaseEvent())
+    fun after_a_401_the_batch_goes_through_once_the_token_changes() {
+        Cache.storePurchase(getTestPurchaseEvent())
         mockService.validToken = "rotated-token"
 
-        val rejected = buildWorker(buildInputData(recordId, EventType.Purchase)).doWork()
-        assertThat(rejected).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readPurchase(recordId)).isNotNull
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
 
         Cache.setup(context, UserIdentity.of("test-user"), "rotated-token")
-        val delivered = buildWorker(buildInputData(recordId, EventType.Purchase)).doWork()
 
-        assertThat(delivered).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readPurchase(recordId)).isNull()
-    }
-
-    /** A new event is still sent once while the token is rejected: that send is what can clear it. */
-    @Test
-    fun doWork_still_sends_while_the_token_is_the_one_that_got_a_401() {
-        val first = Cache.storeImpression(getTestImpressionEvent())
-        val second = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 401
-
-        buildWorker(buildInputData(first, EventType.Impression)).doWork()
-        mockService.lastMethod = null
-        mockService.responseCode = 200
-        val result = buildWorker(buildInputData(second, EventType.Impression)).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
-        assertThat(Cache.readImpression(second)).isNull()
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
     @Test
-    fun a_2xx_with_the_rejected_token_clears_the_mark() {
-        val first = Cache.storeImpression(getTestImpressionEvent())
-        val second = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 401
-        buildWorker(buildInputData(first, EventType.Impression)).doWork()
+    fun while_the_token_is_rejected_only_the_oldest_record_is_sent_as_a_probe() {
+        repeat(3) { Cache.storeImpression(getTestImpressionEvent()) }
+        mockService.script(401)
+        buildWorker().doWork()
+        mockService.sent.clear()
+        mockService.script(401)
+
+        buildWorker().doWork()
+
+        assertThat(mockService.sent.single().getJSONArray("impressions").length()).isEqualTo(1)
+        assertThat(Cache.cachedRecordIds()).hasSize(3)
+    }
+
+    @Test
+    fun a_probe_that_goes_through_clears_the_mark_and_drains_the_rest() {
+        repeat(3) { Cache.storeImpression(getTestImpressionEvent()) }
+        mockService.script(401)
+        buildWorker().doWork()
         assertThat(Cache.isTokenRejected()).isTrue()
+        mockService.sent.clear()
 
-        mockService.responseCode = 200
-        buildWorker(buildInputData(second, EventType.Impression)).doWork()
+        buildWorker().doWork()
 
         assertThat(Cache.isTokenRejected()).isFalse()
+        assertThat(mockService.sent.map { it.getJSONArray("impressions").length() }).containsExactly(1, 2)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
     @Test
     fun a_rejected_token_stops_counting_once_setup_installs_a_different_token() {
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 401
-        buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(401)
+        buildWorker().doWork()
         assertThat(Cache.isTokenRejected()).isTrue()
 
         Cache.setup(context, UserIdentity.of("test-user"), "another-token")
@@ -278,387 +298,77 @@ class EventEmitterWorkerTest {
         assertThat(Cache.isTokenRejected()).isFalse()
     }
 
-    @Test
-    fun a_4xx_discard_notifies_the_listener_with_its_reason() {
-        val discards = mutableListOf<Pair<DiscardReason, Int>>()
-        Analytics.eventDiscardListener = EventDiscardListener { reason, count -> discards += reason to count }
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 400
-
-        buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
-
-        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 1)
-    }
-
-    @Test
-    fun a_throwing_listener_does_not_stop_the_discard() {
-        var notified = false
-        Analytics.eventDiscardListener = EventDiscardListener { _, _ ->
-            notified = true
-            error("host bug")
-        }
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = 400
-
-        val result = buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
-
-        assertThat(notified).isTrue()
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readImpression(recordId)).isNull()
-    }
-
-    @Test
-    fun doWork_impression_nonexistent_returns_success() {
-        val inputData = buildInputData(999999L, EventType.Impression)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Not just "returned success" - success has five sources in doWork() (input guard,
-        // age cap, record absent, unparseable body, real send). Without this the test passes
-        // whichever one fired, including a genuine delivery.
-        assertThat(mockService.lastMethod).isNull()
-    }
-
-    // ==================== Click tests ====================
-
-    @Test
-    fun doWork_click_success_deletes_event_from_cache() {
-        val event = getTestClickEvent()
-        val recordId = Cache.storeClick(event)
-        mockService.responseCode = 201
-
-        val inputData = buildInputData(recordId, EventType.Click)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readClick(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportClick")
-    }
-
-    @Test
-    fun doWork_click_4xx_error_returns_failure_and_deletes_event() {
-        val event = getTestClickEvent()
-        val recordId = Cache.storeClick(event)
-        mockService.responseCode = 422
-
-        val inputData = buildInputData(recordId, EventType.Click)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readClick(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportClick")
-    }
-
-    @Test
-    fun doWork_click_5xx_error_returns_retry() {
-        val event = getTestClickEvent()
-        val recordId = Cache.storeClick(event)
-        mockService.responseCode = 503
-
-        val inputData = buildInputData(recordId, EventType.Click)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readClick(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportClick")
-    }
-
-    @Test
-    fun doWork_click_nonexistent_returns_success() {
-        val inputData = buildInputData(999998L, EventType.Click)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Not just "returned success" - success has five sources in doWork() (input guard,
-        // age cap, record absent, unparseable body, real send). Without this the test passes
-        // whichever one fired, including a genuine delivery.
-        assertThat(mockService.lastMethod).isNull()
-    }
-
-    // ==================== Purchase tests ====================
-
-    @Test
-    fun doWork_purchase_success_deletes_event_from_cache() {
-        val event = getTestPurchaseEvent()
-        val recordId = Cache.storePurchase(event)
-        mockService.responseCode = 200
-
-        val inputData = buildInputData(recordId, EventType.Purchase)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readPurchase(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportPurchase")
-    }
-
-    @Test
-    fun doWork_purchase_4xx_error_returns_failure_and_deletes_event() {
-        val event = getTestPurchaseEvent()
-        val recordId = Cache.storePurchase(event)
-        mockService.responseCode = 400
-
-        val inputData = buildInputData(recordId, EventType.Purchase)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readPurchase(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportPurchase")
-    }
-
-    @Test
-    fun doWork_purchase_5xx_error_returns_retry() {
-        val event = getTestPurchaseEvent()
-        val recordId = Cache.storePurchase(event)
-        mockService.responseCode = 502
-
-        val inputData = buildInputData(recordId, EventType.Purchase)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readPurchase(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportPurchase")
-    }
-
-    @Test
-    fun doWork_purchase_nonexistent_returns_success() {
-        val inputData = buildInputData(999997L, EventType.Purchase)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Not just "returned success" - success has five sources in doWork() (input guard,
-        // age cap, record absent, unparseable body, real send). Without this the test passes
-        // whichever one fired, including a genuine delivery.
-        assertThat(mockService.lastMethod).isNull()
-    }
-
-    // ==================== PageView tests ====================
-
-    @Test
-    fun doWork_pageview_success_deletes_event_from_cache() {
-        val event = getTestPageViewEvent()
-        val recordId = Cache.storePageView(event)
-        mockService.responseCode = 200
-
-        val inputData = buildInputData(recordId, EventType.PageView)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readPageView(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportPageView")
-    }
-
-    @Test
-    fun doWork_pageview_4xx_error_returns_failure_and_deletes_event() {
-        val event = getTestPageViewEvent()
-        val recordId = Cache.storePageView(event)
-        mockService.responseCode = 404
-
-        val inputData = buildInputData(recordId, EventType.PageView)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readPageView(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportPageView")
-    }
-
-    @Test
-    fun doWork_pageview_5xx_error_returns_retry() {
-        val event = getTestPageViewEvent()
-        val recordId = Cache.storePageView(event)
-        mockService.responseCode = 500
-
-        val inputData = buildInputData(recordId, EventType.PageView)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readPageView(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportPageView")
-    }
-
-    @Test
-    fun doWork_pageview_nonexistent_returns_success() {
-        val inputData = buildInputData(999996L, EventType.PageView)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Not just "returned success" - success has five sources in doWork() (input guard,
-        // age cap, record absent, unparseable body, real send). Without this the test passes
-        // whichever one fired, including a genuine delivery.
-        assertThat(mockService.lastMethod).isNull()
-    }
-
-    // ==================== Render tests ====================
-
-    @Test
-    fun doWork_render_success_deletes_event_from_cache() {
-        val event = getTestRenderEvent()
-        val recordId = Cache.storeRender(event)
-        mockService.responseCode = 200
-
-        val inputData = buildInputData(recordId, EventType.Render)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        assertThat(Cache.readRender(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportRender")
-    }
-
-    @Test
-    fun doWork_render_4xx_error_returns_failure_and_deletes_event() {
-        val event = getTestRenderEvent()
-        val recordId = Cache.storeRender(event)
-        mockService.responseCode = 400
-
-        val inputData = buildInputData(recordId, EventType.Render)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readRender(recordId)).isNull()
-        assertThat(mockService.lastMethod).isEqualTo("reportRender")
-    }
-
-    @Test
-    fun doWork_render_5xx_error_returns_retry() {
-        val event = getTestRenderEvent()
-        val recordId = Cache.storeRender(event)
-        mockService.responseCode = 500
-
-        val inputData = buildInputData(recordId, EventType.Render)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        assertThat(Cache.readRender(recordId)).isNotNull
-        assertThat(mockService.lastMethod).isEqualTo("reportRender")
-    }
-
-    @Test
-    fun doWork_render_nonexistent_returns_success() {
-        val inputData = buildInputData(999995L, EventType.Render)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.success())
-        // Not just "returned success" - success has five sources in doWork() (input guard,
-        // age cap, record absent, unparseable body, real send). Without this the test passes
-        // whichever one fired, including a genuine delivery.
-        assertThat(mockService.lastMethod).isNull()
-    }
-
-    // ==================== Exception handling tests ====================
-
-    @Test
-    fun doWork_exception_returns_retry() {
-        val event = getTestImpressionEvent()
-        val recordId = Cache.storeImpression(event)
-        mockService.shouldThrowException = true
-
-        val inputData = buildInputData(recordId, EventType.Impression)
-        val worker = buildWorker(inputData)
-        val result = worker.doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.retry())
-        // Event should NOT be deleted on exception
-        assertThat(Cache.readImpression(recordId)).isNotNull
-    }
-
     // ==================== Helper methods ====================
 
-    private fun assertAuthFailureKeepsEvent(code: Int) {
-        val discards = mutableListOf<DiscardReason>()
-        Analytics.eventDiscardListener = EventDiscardListener { reason, _ -> discards += reason }
-        val recordId = Cache.storeImpression(getTestImpressionEvent())
-        mockService.responseCode = code
+    private fun sentImpressionIds(): List<String> = mockService.sent.flatMap { body ->
+        val array = body.getJSONArray("impressions")
+        (0 until array.length()).map { array.getJSONObject(it).getString("id") }
+    }
 
-        val result = buildWorker(buildInputData(recordId, EventType.Impression)).doWork()
+    private fun assertRetriesAndKeeps(code: Int) {
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(code)
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.retry())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+        assertThat(discards).isEmpty()
+    }
+
+    private fun assertAuthFailureKeeps(code: Int) {
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.script(code)
+
+        val result = buildWorker().doWork()
 
         // failure(), not retry(): retrying resends the same token and only burns attempts.
         assertThat(result).isEqualTo(ListenableWorker.Result.failure())
-        assertThat(Cache.readImpression(recordId)).isNotNull
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
         assertThat(discards).isEmpty()
-        assertThat(mockService.lastMethod).isEqualTo("reportImpression")
+        assertThat(mockService.sent).hasSize(1)
     }
 
-    private fun buildWorker(inputData: Data, attempt: Int = 0): EventEmitterWorker {
+    private fun buildWorker(inputData: Data = Data.EMPTY, attempt: Int = 0): EventEmitterWorker {
         return TestListenableWorkerBuilder<EventEmitterWorker>(context)
             .setInputData(inputData)
             .setRunAttemptCount(attempt)
             .build()
     }
 
-    private fun buildInputData(recordId: Long, eventType: EventType): Data {
-        return Data.Builder()
-            .putLong(EXTRA_RECORD_ID, recordId)
-            .putInt(EXTRA_EVENT_TYPE, eventType.ordinal)
-            .build()
+    /** A `/v2/events` 400 body listing the given positions as rejected, one failure per array. */
+    private fun failures(vararg rejected: Pair<String, List<Int>>): String {
+        val list = rejected.joinToString(",") { (type, indices) ->
+            """{"type":"$type","errCode":"bad_request","field":"placement.position","rule":"min","eventIndices":$indices}"""
+        }
+        return """{"errCode":"bad_request","message":"invalid events","failures":[$list]}"""
     }
 
-    /**
-     * Mock implementation of the analytics service for testing
-     */
+    /** Replies 200 unless scripted; records every body it was asked to send. */
     private class MockAnalyticsService : TopsortAnalyticsHttpService.Service {
-        var responseCode: Int = 200
+        val sent = mutableListOf<JSONObject>()
         var shouldThrowException: Boolean = false
-        var lastMethod: String? = null
 
         /** When set, any other token in effect gets a 401, as the real API would answer. */
         var validToken: String? = null
 
-        override fun reportImpression(impressionEvent: ImpressionEvent): HttpResponse {
-            lastMethod = "reportImpression"
-            return mockResponse()
+        private val scripted = ArrayDeque<Pair<Int, String?>>()
+
+        fun script(code: Int, body: String? = null) {
+            scripted.addLast(code to body)
         }
 
-        override fun reportClick(clickEvent: ClickEvent): HttpResponse {
-            lastMethod = "reportClick"
-            return mockResponse()
-        }
-
-        override fun reportPurchase(purchaseEvent: PurchaseEvent): HttpResponse {
-            lastMethod = "reportPurchase"
-            return mockResponse()
-        }
-
-        override fun reportPageView(pageViewEvent: PageViewEvent): HttpResponse {
-            lastMethod = "reportPageView"
-            return mockResponse()
-        }
-
-        override fun reportRender(renderEvent: RenderEvent): HttpResponse {
-            lastMethod = "reportRender"
-            return mockResponse()
-        }
-
-        override fun reportEvent(event: Event): HttpResponse {
-            lastMethod = "reportEvent"
-            return mockResponse()
-        }
-
-        private fun mockResponse(): HttpResponse {
+        override fun reportEvents(body: String): HttpResponse {
             if (shouldThrowException) {
                 throw RuntimeException("Mock network exception")
             }
-            val code = if (validToken != null && Cache.token != validToken) 401 else responseCode
-            return HttpResponse(
-                code = code,
-                message = if (code in 200..299) "OK" else "Error",
-                body = null
-            )
+            sent += JSONObject(body)
+            val (code, responseBody) = if (validToken != null && Cache.token != validToken) {
+                401 to null
+            } else {
+                scripted.removeFirstOrNull() ?: (200 to null)
+            }
+            return HttpResponse(code = code, message = if (code in 200..299) "OK" else "Error", body = responseBody)
         }
+
+        override fun reportEvent(event: Event): HttpResponse = error("not used by the worker")
     }
 }

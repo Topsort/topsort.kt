@@ -16,7 +16,6 @@ import com.topsort.analytics.model.ClickEvent
 import com.topsort.analytics.model.ClickType
 import com.topsort.analytics.model.auctions.Device
 import com.topsort.analytics.model.Entity
-import com.topsort.analytics.model.EventType
 import com.topsort.analytics.model.Impression
 import com.topsort.analytics.model.ImpressionEvent
 import com.topsort.analytics.model.Page
@@ -350,8 +349,8 @@ object Analytics : TopsortAnalytics {
             ),
         )
 
-        val recordId = Cache.storePurchase(purchaseEvent)
-        enqueueReportedEvent(recordId, EventType.Purchase)
+        Cache.storePurchase(purchaseEvent)
+        enqueueReportedEvent()
     }
 
     override fun reportPageView(
@@ -380,8 +379,8 @@ object Analytics : TopsortAnalytics {
             ),
         )
 
-        val recordId = Cache.storePageView(pageViewEvent)
-        enqueueReportedEvent(recordId, EventType.PageView)
+        Cache.storePageView(pageViewEvent)
+        enqueueReportedEvent()
     }
 
     override fun reportRender(
@@ -508,12 +507,12 @@ object Analytics : TopsortAnalytics {
      * [setup] resolved, and its absence means setup was never called, which is the documented
      * "logged but not sent" degradation rather than an error worth retrying.
      */
-    private fun enqueueReportedEvent(recordId: Long, eventType: EventType) {
+    private fun enqueueReportedEvent() {
         val wm = workManager ?: run {
             Log.e(LOG_TAG, INVALID_CONFIG_ERROR_MESSAGE)
             return
         }
-        EventEmitterWorker.enqueue(wm, recordId, eventType)
+        EventEmitterWorker.enqueue(wm)
     }
 
     private fun assertSetup(): Boolean {
@@ -526,9 +525,9 @@ object Analytics : TopsortAnalytics {
      * Reports several impressions at once, for a caller that builds a list of [Impression]
      * itself via [Impression.Factory].
      *
-     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
-     * rejects a longer "impressions" array outright with a 400, which would permanently discard the
-     * whole batch rather than just the excess. Repeat reports of a resolved bid are dropped before
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], so each fits in one request: the API
+     * rejects a longer "impressions" array outright with a 400 that names no event, which would
+     * permanently discard the whole batch rather than just the excess. Repeat reports of a resolved bid are dropped before
      * splitting.
      */
     public fun reportImpressions(
@@ -547,8 +546,8 @@ object Analytics : TopsortAnalytics {
         unreported.map { it.withResolvedOpaqueUserId() }
             .chunked(MAX_EVENTS_PER_REQUEST)
             .forEach { chunk ->
-                val recordId = Cache.storeImpression(ImpressionEvent(impressions = chunk))
-                enqueueReportedEvent(recordId, EventType.Impression)
+                Cache.storeImpression(ImpressionEvent(impressions = chunk))
+                enqueueReportedEvent()
             }
     }
 
@@ -564,8 +563,8 @@ object Analytics : TopsortAnalytics {
             clicks = clicks.map { it.withResolvedOpaqueUserId() },
         )
 
-        val recordId = Cache.storeClick(clickEvent)
-        enqueueReportedEvent(recordId, EventType.Click)
+        Cache.storeClick(clickEvent)
+        enqueueReportedEvent()
     }
 
     /**
@@ -573,9 +572,9 @@ object Analytics : TopsortAnalytics {
      * once, say. Public for the same reason [reportImpressions] is: a caller can build a list of
      * [Render] themselves via [Render.Factory] rather than reporting one render per call.
      *
-     * Split into events of at most [MAX_EVENTS_PER_REQUEST], each delivered independently: the API
-     * rejects a longer "renders" array outright with a 400, which would permanently discard the
-     * whole batch rather than just the excess.
+     * Split into events of at most [MAX_EVENTS_PER_REQUEST], so each fits in one request: the API
+     * rejects a longer "renders" array outright with a 400 that names no event, which would
+     * permanently discard the whole batch rather than just the excess.
      */
     public fun reportRenders(
         renders: List<Render>,
@@ -593,8 +592,8 @@ object Analytics : TopsortAnalytics {
         unreported.map { it.withResolvedOpaqueUserId() }
             .chunked(MAX_EVENTS_PER_REQUEST)
             .forEach { chunk ->
-                val recordId = Cache.storeRender(RenderEvent(renders = chunk))
-                enqueueReportedEvent(recordId, EventType.Render)
+                Cache.storeRender(RenderEvent(renders = chunk))
+                enqueueReportedEvent()
             }
     }
 }

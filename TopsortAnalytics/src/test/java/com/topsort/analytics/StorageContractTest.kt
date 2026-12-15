@@ -30,9 +30,9 @@ class StorageContractTest {
     @Test
     fun `work names and input data keys`() {
         assertThat(EMITTER_WORK_NAME).isEqualTo("TopsortAnalyticsReporter")
+        assertThat(EMITTER_BATCH_WORK_NAME).isEqualTo("TopsortAnalyticsReporter-batch")
         assertThat(SWEEP_WORK_NAME).isEqualTo("TopsortAnalyticsPendingSweep")
         assertThat(EXTRA_RECORD_ID).isEqualTo("EXTRA_RECORD_ID")
-        assertThat(EXTRA_EVENT_TYPE).isEqualTo("EXTRA_EVENT_TYPE")
     }
 
     @Test
