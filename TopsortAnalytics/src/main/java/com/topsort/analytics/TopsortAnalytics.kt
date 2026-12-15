@@ -109,7 +109,7 @@ interface TopsortAnalytics {
     /**
      * Reports a purchase event.
      *
-     * @param items the list of purchased items. Each needs a non-empty productId, a quantity of at
+     * @param items the list of purchased items. Each needs a non-blank productId, a quantity of at
      * least 1 and a unitPrice. An item that breaks one of these rules is left out and the rest of
      * the purchase is sent: the reason is logged and [EventDiscardListener] hears it as
      * [DiscardReason.INVALID_ITEM], with the number of items left out. Items at exactly 0, such as

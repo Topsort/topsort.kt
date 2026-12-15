@@ -71,7 +71,16 @@ internal class PurchaseValidationTest {
     @Test
     fun `empty productId is invalid`() {
         assertThat(checkPurchaseItems(listOf(valid.copy(productId = ""))).errors)
-            .containsExactly("items[0] (): productId must not be empty")
+            .containsExactly("items[0] (): productId must not be blank")
+    }
+
+    @Test
+    fun `whitespace-only productId is invalid`() {
+        val checked = checkPurchaseItems(listOf(valid, valid.copy(productId = "  ")))
+
+        assertThat(checked.sendable).containsExactly(valid)
+        assertThat(checked.invalidCount).isEqualTo(1)
+        assertThat(checked.errors).containsExactly("items[1] (  ): productId must not be blank")
     }
 
     @Test

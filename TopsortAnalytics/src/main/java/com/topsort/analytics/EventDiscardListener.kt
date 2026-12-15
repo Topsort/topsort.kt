@@ -30,10 +30,10 @@ enum class DiscardReason {
     INVALID_EVENT,
 
     /**
-     * Items left out of a purchase when it was reported, because the API would reject the whole
-     * purchase for them with a 400: an empty productId, a quantity below 1, or a missing or
-     * negative unitPrice. The rest of the purchase is still sent. The count is the number of items
-     * left out, not of events, and the log names each item and field.
+     * Items left out of a purchase when it was reported: a productId that is empty or only
+     * whitespace, a quantity below 1, or a missing or negative unitPrice. The API rejects the whole
+     * purchase with a 400 for most of these. The rest of the purchase is still sent. The count is
+     * the number of items left out, not of events, and the log names each item and field.
      */
     INVALID_ITEM,
 }

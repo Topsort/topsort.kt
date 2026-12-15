@@ -108,7 +108,8 @@ data class Purchase(
 data class PurchasedItem(
 
     /**
-     * The marketplace ID of the product being purchased
+     * The marketplace ID of the product being purchased. An item whose productId is empty or only
+     * whitespace is left out of the purchase.
      */
     val productId: String,
 
@@ -188,7 +189,7 @@ internal fun checkPurchaseItems(items: List<PurchasedItem>): CheckedPurchaseItem
     var invalidCount = 0
     items.forEachIndexed { index, item ->
         val itemErrors = listOfNotNull(
-            "productId must not be empty".takeIf { item.productId.isEmpty() },
+            "productId must not be blank".takeIf { item.productId.isBlank() },
             "quantity must be at least 1, was ${item.quantity}".takeIf { item.quantity < 1 },
             when {
                 item.unitPrice == null -> "unitPrice is required"

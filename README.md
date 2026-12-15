@@ -231,7 +231,7 @@ Analytics.reportPurchase(
 )
 ```
 
-Every item needs a non-empty `productId`, a `quantity` of at least 1 and a `unitPrice` of 0 or more. The API rejects a whole purchase when one of its items breaks a rule, so the SDK checks each item first:
+Every item needs a `productId` that is not empty or only whitespace, a `quantity` of at least 1 and a `unitPrice` of 0 or more. The API rejects a whole purchase when one of its items breaks a rule, so the SDK checks each item first:
 
 * An item that breaks a rule is left out and the rest of the purchase is sent. The reason is logged, naming the item and the field, and an `EventDiscardListener` hears `DiscardReason.INVALID_ITEM` with the number of items left out.
 * An item at exactly 0, such as a gift, is left out without telling the listener.
