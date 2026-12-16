@@ -30,9 +30,10 @@ internal const val KEY_PENDING_RECORD_IDS = "KEY_PENDING_RECORD_IDS"
 internal const val KEY_DEFERRED_RECORDS = "KEY_DEFERRED_RECORDS"
 
 /**
- * Set when [KEY_PENDING_RECORD_IDS] could not be decrypted. The next read rebuilds
- * [KEY_CACHED_RECORD_IDS] from the record bodies and then removes this key. The id list
- * itself stays, so a read that also cannot enumerate the map still delivers the ids it listed.
+ * Set when [KEY_PENDING_RECORD_IDS] could not be decrypted. The next read that can enumerate
+ * the map rebuilds [KEY_CACHED_RECORD_IDS] from the record bodies and then removes this key.
+ * Until then, ids newer than the list are read one key at a time. The list itself stays, so a
+ * read that cannot enumerate the map still delivers the ids it already listed.
  */
 internal const val KEY_RECOVER_RECORD_IDS = "KEY_RECOVER_RECORD_IDS"
 

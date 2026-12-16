@@ -624,19 +624,25 @@ internal object Cache {
 
     /**
      * When the pending value will not decrypt, rebuild the id list from the record bodies and
-     * merge it with the list already stored. Null when there is nothing to recover, or the map
-     * itself cannot be read. The stored list is left in place in that case, so delivery can
-     * still send the ids it already had, and [KEY_RECOVER_RECORD_IDS] makes a later read retry.
+     * merge it with the list already stored. Null when there is nothing new to add: the stored
+     * list is left in place, so delivery can still send the ids it already had.
+     *
+     * A map that cannot be read does not give up on the ids that were only in the pending value.
+     * Those are newer than the list, so they are read one key at a time from [KEY_RECENT_RECORD_ID]
+     * down. A body that will not read is discarded, which is what lets a later enumeration succeed.
+     * The recovery mark stays until an enumeration actually rebuilds the list.
      */
     private fun recoverUnreadablePending(): RecordIds? {
         snapshotPending()
         if (!pendingUnreadable && !recoveryOwed()) return null
-        val discovered = discoverRecordIds() ?: return null
+        val discovered = discoverRecordIds()
+        val floor = if (discovered != null) 0L else synchronized(indexLock) { readIndexOrNull() }?.maxOrNull() ?: 0L
+        val extra = discovered ?: readableUnmergedIds(preferences, persistedRecentRecordId(preferences, recentRecordId), floor, MAX_CACHED_RECORDS, ::recordKey, unreadableRecordsForTest::remove) { discardAll(it, DiscardReason.UNKNOWN_EVENT_TYPE) } ?: return null
         val included = synchronized(indexLock) {
             val pendingNow = snapshotPending()
             val base = readIndexOrNull() ?: emptyList()
-            pendingUnreadable = false
-            writeIndex((base + discovered + pendingNow).distinct().sorted(), clearRecovery = true)
+            if (discovered != null) pendingUnreadable = false
+            writeIndex((base + extra + pendingNow).distinct().sorted(), discovered != null)
             pendingNow
         }
         removePending(included)

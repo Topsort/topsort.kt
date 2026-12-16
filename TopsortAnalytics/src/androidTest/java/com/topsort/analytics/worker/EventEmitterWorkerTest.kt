@@ -394,19 +394,30 @@ class EventEmitterWorkerTest {
         Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
         Cache.blockEnumerationForTest = true
 
+        // Enumeration cannot see the impression. It is newer than the list, so the tail read
+        // finds it one key at a time, and the click already on the list is sent too.
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(sentEventCount("clicks")).isEqualTo(1)
-        assertThat(sentEventCount("impressions")).isEqualTo(0)
-        assertThat(discards).isEmpty()
-
-        // The process dies before a later read can enumerate. The mark has to still be on disk,
-        // or this launch trusts the id list and the impression stays unsent.
-        Cache.resetPendingHydrationForTest()
-        Cache.blockEnumerationForTest = false
-
-        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(sentEventCount("impressions")).isEqualTo(1)
         assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun a_corrupt_unmerged_body_does_not_hide_the_records_stored_with_it() {
+        val click = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(click)
+        val impression = Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeClick(getTestClickEvent())
+        Cache.resetPendingHydrationForTest()
+        Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
+        Cache.unreadableRecordsForTest += impression
+        Cache.blockEnumerationForTest = true
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(sentEventCount("clicks")).isEqualTo(2)
+        assertThat(sentEventCount("impressions")).isEqualTo(0)
+        assertThat(discards).containsExactly(DiscardReason.UNKNOWN_EVENT_TYPE to 1)
         assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
