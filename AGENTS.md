@@ -31,8 +31,9 @@ Event pipeline:
 Analytics.report*()
     │
     ▼
-Cache (SharedPreferences)     ◄── persistent; event body and record counter
-    │                             written in one editor
+Cache (SharedPreferences)     ◄── persistent; one editor writes the body,
+    │                             the counter and a pending id. A report
+    │                             does not rewrite the id list
     ▼
 WorkManager                   ◄── one unique delivery unit (KEEP), network-
     │                             constrained; drains the cache in requests of
@@ -46,13 +47,21 @@ which enforces the capacity bound, prunes unreadable records, and enqueues deliv
 left. The sweep runs on a WorkManager thread, never inline in `setup()`: reading the cache decrypts
 every record and pruning writes synchronously.
 
+The worker merges that pending buffer into the id list. If the pending value will not decrypt, the
+list stays and the same editor writes a recovery mark. A later read that can enumerate the
+preferences map rebuilds the list from the record bodies and clears the mark. A read that cannot
+reads the ids newer than the list, one key at a time, discards a body that will not read, and sends
+the rest.
+
 One request carries many events, and the API rejects the whole request for one bad event. When the
 400 lists the rejected events (`failures[].eventIndices`), only those are discarded: a record with
 some events rejected is rewritten with the rest, and what is left is sent again at once. That is
 safe because the engine answers a 400 before producing anything. A permanent 4xx that names no
 event, or a 400 whose positions do not describe the body, is sent again one record at a time, and
 only a record that still fails alone is discarded. 401 and 403 keep the records and mark the token
-rejected. 408 and 429 are retried.
+rejected. 408, 429, a 5xx and an exception while sending are retried, up to 5 attempts. Past that
+the batch is deferred for 15 minutes and the run continues with the records behind it. The deferred
+records stay cached.
 
 Nothing is discarded for being old. Whether a late event still attributes depends on the
 marketplace's attribution window, and whether it is still billable depends on the campaign's charge
