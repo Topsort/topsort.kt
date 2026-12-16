@@ -77,9 +77,13 @@ internal object Cache {
     /** False until [pendingIds] has been loaded from [KEY_PENDING_RECORD_IDS] in this process. */
     private var pendingHydrated = false
 
+    /** Bumped every time the pending key is written. A drop of an unreadable value uses it to notice a newer write. */
+    private var pendingWrites = 0L
+
     /**
-     * Guards [pendingIds] only. Not held across a commit of the id list or a record delete:
-     * [storeEvent] takes it on the caller's thread, and those commits belong to worker threads.
+     * Guards [pendingIds] only. Not held across a commit: [storeEvent] takes it on the caller's
+     * thread. The pending key is applied under the lock, so the file rewrite happens after the
+     * lock is released.
      */
     private val pendingLock = Any()
 
@@ -93,6 +97,10 @@ internal object Cache {
     /** When set, the next id discovery fails the way a corrupt encrypted entry fails `getAll`. */
     @VisibleForTesting
     internal var failEnumerationForTest: Boolean = false
+
+    /** Metadata keys whose next read fails the way a value that will not decrypt fails `getString`. */
+    @VisibleForTesting
+    internal val unreadableMetadataKeysForTest = mutableSetOf<String>()
 
     /** Record ids whose read throws, so a test can simulate one value that will not decrypt. */
     @VisibleForTesting
@@ -400,16 +408,19 @@ internal object Cache {
         synchronized(pendingLock) {
             pendingIds.clear()
             pendingHydrated = true
+            pendingWrites = 0
         }
         synchronized(indexLock) {
             preferences.edit().clear().commit()
             unreadableRecordsForTest.clear()
+            unreadableMetadataKeysForTest.clear()
             failEnumerationForTest = false
             deliveryGeneration = 0
         }
         synchronized(pendingLock) {
             pendingIds.clear()
             pendingHydrated = true
+            pendingWrites = 0
         }
         recentRecordId = 0
         token = ""
@@ -422,6 +433,15 @@ internal object Cache {
     @Synchronized
     fun remigratePlaintextForTest() {
         migrateFromPlaintextPreferences(applicationContext)
+    }
+
+    /** The next pending read loads the key again. Tests use it to simulate a new process. */
+    @VisibleForTesting
+    fun resetPendingHydrationForTest() {
+        synchronized(pendingLock) {
+            pendingIds.clear()
+            pendingHydrated = false
+        }
     }
 
     /** The id list as stored, or null when discovery has not published one. */
@@ -486,19 +506,29 @@ internal object Cache {
         val ids = excludingDeferred(kept).take(limit)
 
         val records = mutableListOf<PendingRecord>()
+        val absent = mutableListOf<Long>()
         val uninterpretable = mutableListOf<Long>()
         ids.forEach { recordId ->
-            val record = try {
+            try {
                 if (recordId in unreadableRecordsForTest) error("unreadable record $recordId")
-                parseRecord(recordId)
+                // Null means the key is gone. A pending id can outlive its body when the buffer
+                // write lands after the delete, and that record was already delivered or dropped.
+                // Reporting it as discarded would count a loss that did not happen.
+                val json = preferences.getString(recordKey(recordId), null)
+                if (json == null) {
+                    absent += recordId
+                } else {
+                    val record = parseRecord(recordId, json)
+                    if (record != null) records += record else uninterpretable += recordId
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Cached record $recordId cannot be read", e)
-                null
+                uninterpretable += recordId
             }
-            if (record != null) records += record else uninterpretable += recordId
         }
+        deleteEvents(absent)
 
-        // A record whose event type cannot be determined can never be sent - nothing knows which
+        // A record whose event type cannot be determined can never be sent. Nothing knows which
         // endpoint it belongs to. Skipping it without removing it would leave it to be re-read and
         // re-decrypted by every sweep for the lifetime of the install. This is the same call the
         // worker makes when a cached body will not parse back into an event.
@@ -507,12 +537,8 @@ internal object Cache {
         return records
     }
 
-    /**
-     * Reads a record once and pulls out both the event type, from its top-level JSON key, and when
-     * its first event occurred. Null when the record is absent or its shape is unrecognised.
-     */
-    private fun parseRecord(recordId: Long): PendingRecord? {
-        val json = readEvent(recordId) ?: return null
+    /** The event type from the top-level JSON key, or null when the shape is unrecognised. */
+    private fun parseRecord(recordId: Long, json: String): PendingRecord? {
         val obj = JSONObject(json)
         val key = EVENT_TYPE_BY_JSON_KEY.keys.firstOrNull { obj.has(it) } ?: return null
         return PendingRecord(recordId, EVENT_TYPE_BY_JSON_KEY.getValue(key))
@@ -591,19 +617,69 @@ internal object Cache {
         return (index + snapshotPending()).distinct()
     }
 
-    private fun snapshotPending(): List<Long> = synchronized(pendingLock) {
-        hydratePendingLocked()
-        pendingIds.toList()
+    private fun snapshotPending(): List<Long> {
+        val (ids, failedAt) = synchronized(pendingLock) {
+            val failed = hydratePendingLocked()
+            pendingIds.toList() to failed
+        }
+        if (failedAt != null) dropUnreadPending(failedAt)
+        return ids
     }
 
-    /** Caller holds [pendingLock]. */
-    private fun hydratePendingLocked() {
-        if (pendingHydrated) return
-        val raw = preferences.getString(KEY_PENDING_RECORD_IDS, null)
-        if (!raw.isNullOrEmpty()) {
-            raw.split(',').forEach { part -> part.toLongOrNull()?.let { pendingIds.add(it) } }
+    /**
+     * Loads the pending buffer. Returns the [pendingWrites] value to drop the key against when
+     * the stored value will not decrypt, or null when the buffer is loaded. Caller holds [pendingLock].
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun hydratePendingLocked(): Long? {
+        if (pendingHydrated) return null
+        val raw = try {
+            readPendingValue()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not read $KEY_PENDING_RECORD_IDS", e)
+            pendingIds.clear()
+            pendingHydrated = true
+            return pendingWrites
         }
+        addPendingTokens(raw)
         pendingHydrated = true
+        return null
+    }
+
+    private fun readPendingValue(): String? {
+        if (unreadableMetadataKeysForTest.remove(KEY_PENDING_RECORD_IDS)) {
+            error("unreadable metadata $KEY_PENDING_RECORD_IDS")
+        }
+        return preferences.getString(KEY_PENDING_RECORD_IDS, null)
+    }
+
+    private fun addPendingTokens(raw: String?) {
+        if (raw.isNullOrEmpty()) return
+        raw.split(',').forEach { part -> part.toLongOrNull()?.let { pendingIds.add(it) } }
+    }
+
+    /**
+     * Removes an unreadable pending value without holding [pendingLock] across the commit.
+     * A store that landed during the commit wrote a newer value, and is written back.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun dropUnreadPending(writesAtFailure: Long) {
+        val editor = synchronized(pendingLock) {
+            if (pendingWrites != writesAtFailure) return
+            preferences.edit().remove(KEY_PENDING_RECORD_IDS)
+        }
+        try {
+            editor.commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not drop $KEY_PENDING_RECORD_IDS", e)
+            return
+        }
+        val replacement = synchronized(pendingLock) {
+            if (pendingWrites == writesAtFailure) null else pendingIds.joinToString(",")
+        }
+        if (replacement != null) {
+            preferences.edit().putString(KEY_PENDING_RECORD_IDS, replacement).apply()
+        }
     }
 
     /** Appends [recordId] and applies [editor], which also carries the record body. */
@@ -611,20 +687,52 @@ internal object Cache {
         synchronized(pendingLock) {
             hydratePendingLocked()
             pendingIds.add(recordId)
+            pendingWrites++
             editor.putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(","))
             editor.apply()
         }
     }
 
-    /** Drops ids that are now on the id list, keeping any stored after [ids] was snapshotted. */
+    /**
+     * Drops ids that are now on the id list, keeping any stored after [ids] was snapshotted.
+     * Applied, not committed: the caller of [storeEvent] holds [pendingLock] and must not wait
+     * on a rewrite of the preferences file.
+     */
     private fun removePending(ids: Collection<Long>) {
         if (ids.isEmpty()) return
         val gone = ids.toSet()
-        synchronized(pendingLock) {
-            hydratePendingLocked()
-            if (pendingIds.none { it in gone }) return
-            pendingIds.removeAll(gone)
-            preferences.edit().putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(",")).commit()
+        val failedAt = synchronized(pendingLock) {
+            val failed = hydratePendingLocked()
+            if (pendingIds.none { it in gone }) {
+                failed
+            } else {
+                pendingIds.removeAll(gone)
+                pendingWrites++
+                preferences.edit().putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(",")).apply()
+                null
+            }
+        }
+        if (failedAt != null) dropUnreadPending(failedAt)
+    }
+
+    /**
+     * A metadata value that will not decrypt is treated as absent and removed, so the next read
+     * does not throw. Not for [KEY_PENDING_RECORD_IDS]: that read runs on the caller's thread, and
+     * this remove is a commit. Caller must not hold [pendingLock].
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun readMetadata(key: String): String? {
+        return try {
+            if (unreadableMetadataKeysForTest.remove(key)) error("unreadable metadata $key")
+            preferences.getString(key, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not read $key", e)
+            try {
+                preferences.edit().remove(key).commit()
+            } catch (removeError: Exception) {
+                Log.e(TAG, "Could not drop $key", removeError)
+            }
+            null
         }
     }
 
@@ -644,7 +752,7 @@ internal object Cache {
 
     /** Null when the id list has never been written. Empty when it has been written and holds nothing. */
     private fun readIndexOrNull(): List<Long>? {
-        val raw = preferences.getString(KEY_CACHED_RECORD_IDS, null) ?: return null
+        val raw = readMetadata(KEY_CACHED_RECORD_IDS) ?: return null
         if (raw.isEmpty()) return emptyList()
         val parts = raw.split(',')
         val ids = parts.mapNotNull { it.toLongOrNull() }
@@ -656,7 +764,7 @@ internal object Cache {
     }
 
     private fun readDeferred(): MutableMap<Long, Long> {
-        val raw = preferences.getString(KEY_DEFERRED_RECORDS, null)
+        val raw = readMetadata(KEY_DEFERRED_RECORDS)
         if (raw.isNullOrEmpty()) return linkedMapOf()
         val deferred = linkedMapOf<Long, Long>()
         raw.split(',').forEach { part ->

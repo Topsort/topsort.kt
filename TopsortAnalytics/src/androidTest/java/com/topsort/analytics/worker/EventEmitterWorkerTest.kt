@@ -17,6 +17,8 @@ import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.EXTRA_RECORD_ID
 import com.topsort.analytics.EventDiscardListener
 import com.topsort.analytics.KEY_CACHED_RECORD_IDS
+import com.topsort.analytics.KEY_DEFERRED_RECORDS
+import com.topsort.analytics.KEY_PENDING_RECORD_IDS
 import com.topsort.analytics.KEY_TOKEN
 import com.topsort.analytics.PREFERENCES_NAME
 import com.topsort.analytics.UserIdentity
@@ -343,6 +345,55 @@ class EventEmitterWorkerTest {
 
         assertThat(Cache.persistedRecordIndexForTest()).isNull()
         assertThat(Cache.cachedRecordIds()).containsExactly(kept, 4242L)
+    }
+
+    @Test
+    fun a_report_survives_an_unreadable_pending_id_list() {
+        val click = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(click)
+        Cache.resetPendingHydrationForTest()
+        Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
+
+        Cache.storeImpression(getTestImpressionEvent())
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(2)
+        assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun an_unreadable_id_list_is_rebuilt_and_the_record_is_sent() {
+        Cache.storeImpression(getTestImpressionEvent())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+        Cache.unreadableMetadataKeysForTest += KEY_CACHED_RECORD_IDS
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.single().has("impressions")).isTrue()
+        assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun an_unreadable_defer_set_does_not_stop_delivery() {
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.unreadableMetadataKeysForTest += KEY_DEFERRED_RECORDS
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.single().has("impressions")).isTrue()
+        assertThat(discards).isEmpty()
+    }
+
+    @Test
+    fun a_listed_id_with_no_body_is_not_reported_as_discarded() {
+        val id = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(id)
+        EventPipelineHarness.eraseRecordBody(id)
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).isEmpty()
+        assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
     @Test

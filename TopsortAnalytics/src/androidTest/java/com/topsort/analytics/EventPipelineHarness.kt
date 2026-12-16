@@ -116,6 +116,11 @@ internal object EventPipelineHarness {
         }
     }
 
+    /** Removes the body and leaves the id listed, so a test can see an id whose record is already gone. */
+    fun eraseRecordBody(recordId: Long) {
+        rawPreferences().edit().remove(rawRecordKey(recordId)).commit()
+    }
+
     /**
      * Overwrites the `occurredAt` of the first event in an existing record, leaving the rest of the
      * body exactly as the library wrote it.
