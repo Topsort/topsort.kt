@@ -10,6 +10,7 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.topsort.analytics.Cache
+import com.topsort.analytics.CacheUnreadableException
 import com.topsort.analytics.DiscardReason
 import com.topsort.analytics.EMITTER_BATCH_WORK_NAME
 import com.topsort.analytics.EMITTER_WORK_NAME
@@ -18,7 +19,6 @@ import com.topsort.analytics.EXTRA_RECORD_ID
 import com.topsort.analytics.PendingRecord
 import com.topsort.analytics.model.EventType
 import com.topsort.analytics.service.TopsortAnalyticsHttpService
-import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -28,7 +28,8 @@ import org.json.JSONObject
  * One request carries many events, and the API rejects the whole request when any of them is
  * invalid. Its 400 lists each rejected event by position, so only those are discarded and the rest
  * are sent again straight away. That is safe because the API answers a 400 before it produces
- * anything.
+ * anything. A permanent failure that names no event is sent again one record at a time, and only
+ * a record that fails alone is discarded.
  */
 internal class EventEmitterWorker(
     context: Context,
@@ -51,16 +52,26 @@ internal class EventEmitterWorker(
         }
 
         repeat(MAX_READS_PER_RUN) {
-            val pending = Cache.pendingRecords(MAX_RECORDS_PER_READ).let {
-                // The backlog would most likely get the same 401 again, so send only the oldest
-                // record. Without that probe nothing could ever clear the mark, and a 401 for a key
-                // that still works would silence an install that keeps passing the same key.
-                if (Cache.isTokenRejected()) it.take(1) else it
+            val generation = Cache.deliveryGeneration()
+            val pending = try {
+                Cache.pendingRecords(MAX_RECORDS_PER_READ).let {
+                    // The backlog would most likely get the same 401 again, so send only the oldest
+                    // record. Without that probe nothing could ever clear the mark, and a 401 for a key
+                    // that still works would silence an install that keeps passing the same key.
+                    if (Cache.isTokenRejected()) it.take(1) else it
+                }
+            } catch (e: CacheUnreadableException) {
+                Log.e(TAG, "Could not read the cache", e)
+                return retryOrStop()
             }
-            if (pending.isEmpty()) return Result.success()
-
-            packBatches(pending.mapNotNull(::readRecord)).forEach { batch ->
-                deliver(batch)?.let { return it }
+            if (pending.isEmpty()) {
+                // An event stored during this read is not in [pending]. The next pass picks it up.
+                // One stored after this check still waits for the next report or setup().
+                if (Cache.deliveryGeneration() == generation) return Result.success()
+            } else {
+                packBatches(pending.mapNotNull(::readRecord)).forEach { batch ->
+                    deliver(batch)?.let { return it }
+                }
             }
         }
         // Whatever is still cached goes out with the next report or the next setup().
@@ -77,9 +88,10 @@ internal class EventEmitterWorker(
                 EventType.PageView -> Cache.readPageView(record.recordId)?.toJsonObject()
                 EventType.Render -> Cache.readRender(record.recordId)?.toJsonObject()
             }
-        } catch (e: JSONException) {
-            // The cached body cannot be turned back into an event, so it can never be sent. Left in
-            // place it would be re-read by every run for the lifetime of the install.
+        } catch (e: Exception) {
+            // JSONException is the usual case. A body can also fail later, for example
+            // EntityType.valueOf on a type this version does not know. Either way the record can
+            // never be sent, and left in place it would fail every later record in the same read.
             Cache.discard(record.recordId, DiscardReason.UNPARSEABLE_BODY, e.message)
             return null
         }
@@ -101,7 +113,7 @@ internal class EventEmitterWorker(
                 TopsortAnalyticsHttpService.service.reportEvents(batch.toJsonObject().toString())
             } catch (e: Exception) {
                 Log.e(TAG, "Exception reporting ${batch.eventCount} event(s)", e)
-                return retryOrGiveUp()
+                return giveUpOrRetry(batch)
             }
 
             when (toSendResult(response.code, response.message, batch.eventCount)) {
@@ -119,15 +131,12 @@ internal class EventEmitterWorker(
                     Cache.rejectToken(sentWith)
                     return Result.failure()
                 }
-                SendResult.TRANSIENT_FAILURE -> return retryOrGiveUp()
+                SendResult.TRANSIENT_FAILURE -> return giveUpOrRetry(batch)
                 SendResult.PERMANENT_FAILURE -> {
                     @Suppress("detekt:MagicNumber")
                     val failures = if (response.code == 400) parseEventFailures(response.body) else null
                     val partition = failures?.let(batch::partition)
-                    if (partition == null) {
-                        Cache.discardAll(batch.recordIds, DiscardReason.PERMANENTLY_REJECTED, batch.eventCount)
-                        return null
-                    }
+                    if (partition == null) return resendOrDiscard(batch)
                     failures.forEach {
                         val rule = listOfNotNull(it.field, it.rule).joinToString(" ")
                         Log.e(TAG, "API rejected ${it.type} at ${it.eventIndices}: ${it.errCode} $rule")
@@ -146,12 +155,42 @@ internal class EventEmitterWorker(
         return null
     }
 
-    /** Past the cap the records stay cached; the next report or setup() enqueues a fresh run. */
-    private fun retryOrGiveUp(): Result =
+    /**
+     * A permanent failure that did not name the events it rejected. One record is discarded, the
+     * same loss as before batching. Several are sent again one at a time, so one bad record does
+     * not take the others with it. A record that then fails alone comes back here with nothing
+     * left to split.
+     */
+    private fun resendOrDiscard(batch: EventBatch): Result? {
+        if (batch.records.size == 1) {
+            Cache.discardAll(batch.recordIds, DiscardReason.PERMANENTLY_REJECTED, batch.eventCount)
+            return null
+        }
+        for (record in batch.records) {
+            deliver(EventBatch(listOf(record)))?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Retries a transient failure until the attempt budget is spent. Past that, [batch] is deferred
+     * and the run continues with whatever was cached behind it. Deferral keeps the records, and
+     * keeps them from blocking every later record until the cache evicts them.
+     */
+    private fun giveUpOrRetry(batch: EventBatch): Result? =
         if (runAttemptCount + 1 < MAX_DELIVERY_ATTEMPTS) {
             Result.retry()
         } else {
-            Log.w(TAG, "Giving up for now after $MAX_DELIVERY_ATTEMPTS attempts")
+            Log.w(TAG, "Giving up for now on ${batch.recordIds} after $MAX_DELIVERY_ATTEMPTS attempts")
+            Cache.deferRecords(batch.recordIds)
+            null
+        }
+
+    /** A read that failed, as opposed to a cache that is empty. Never reported as success. */
+    private fun retryOrStop(): Result =
+        if (runAttemptCount + 1 < MAX_DELIVERY_ATTEMPTS) {
+            Result.retry()
+        } else {
             Result.failure()
         }
 
@@ -218,9 +257,10 @@ internal class EventEmitterWorker(
          * running at once could both read a record before either deletes it, and the events API
          * does not deduplicate. A chain couples unrelated runs: work appended after a terminal
          * failure is cancelled with it. KEEP leaves a pending or running unit alone, and that unit
-         * reads the cache again until it is empty, so an event stored while it runs still goes
-         * out. Only one stored in the instant the unit finishes waits, still cached, for the next
-         * report or setup().
+         * reads the cache again until it is empty. storeEvent bumps a generation, and the run reads
+         * once more before it succeeds when that generation changed, so an event stored while it
+         * runs still goes out. Only one stored after that last check waits, still cached, for the
+         * next report or setup().
          *
          * Nothing here decides whether an event is too old to send. That depends on the
          * marketplace's attribution window and the campaign's charge type - a CPM impression is

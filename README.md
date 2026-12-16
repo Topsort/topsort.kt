@@ -513,7 +513,8 @@ delivery attempt resends only the oldest one, so fix the key and call `setup()` 
 succeeds the rest of the backlog follows, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
 form it can no longer read. When a 400 names the events it rejected, only those are dropped, each
 is logged with the field and rule at fault, and the rest of the request is sent again. A 4xx that
-names no event drops every event in the request. To count that loss yourself, register a listener; it runs on
+names no event, or a 400 whose positions do not match the request, is sent again one record at a time,
+and only a record that still fails on its own is dropped. To count that loss yourself, register a listener; it runs on
 the SDK's worker thread, so keep it quick and capture no `Context`:
 
 ```kotlin

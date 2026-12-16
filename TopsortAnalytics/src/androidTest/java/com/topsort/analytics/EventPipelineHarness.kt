@@ -107,6 +107,8 @@ internal object EventPipelineHarness {
      */
     fun plantRawRecord(recordId: Long, json: String) {
         rawPreferences().edit().putString(rawRecordKey(recordId), json).commit()
+        // The body is written past storeEvent, so it is not on the id list until this adopts it.
+        Cache.adoptPlantedRecordForTest(recordId)
         check(recordId in Cache.cachedRecordIds()) {
             "planted record $recordId is not visible to Cache - the test is writing to a " +
                 "different store than the one under test"

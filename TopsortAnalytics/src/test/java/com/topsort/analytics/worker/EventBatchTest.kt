@@ -53,6 +53,44 @@ class EventBatchTest {
         assertThat(batches.map { it.recordIds }).containsExactly(listOf(1L), listOf(2L))
     }
 
+    @Test
+    fun `a record over the limit does not share its batch with another type`() {
+        val batches = packBatches(
+            listOf(
+                record(1, "renders", *Array(51) { "r$it" }),
+                record(2, "clicks", "c"),
+            ),
+        )
+
+        assertThat(batches.map { it.recordIds }).containsExactly(listOf(1L), listOf(2L))
+    }
+
+    @Test
+    fun `a record over the limit waits behind a batch that already has events`() {
+        val batches = packBatches(
+            listOf(
+                record(1, "clicks", "c"),
+                record(2, "renders", *Array(51) { "r$it" }),
+                record(3, "impressions", "i"),
+            ),
+        )
+
+        assertThat(batches.map { it.recordIds }).containsExactly(listOf(1L, 3L), listOf(2L))
+    }
+
+    @Test
+    fun `later records of a type stay behind an earlier record over the limit`() {
+        val batches = packBatches(
+            listOf(
+                record(1, "impressions", *Array(40) { "a$it" }),
+                record(2, "impressions", *Array(51) { "b$it" }),
+                record(3, "impressions", "c"),
+            ),
+        )
+
+        assertThat(batches.map { it.recordIds }).containsExactly(listOf(1L), listOf(2L), listOf(3L))
+    }
+
     // ==================== parseEventFailures ====================
 
     @Test

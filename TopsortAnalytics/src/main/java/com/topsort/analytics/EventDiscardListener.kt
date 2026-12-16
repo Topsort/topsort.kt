@@ -15,9 +15,10 @@ enum class DiscardReason {
     /**
      * The API rejected it with a 4xx; retrying the same body would be rejected again. Events are
      * sent several to a request: when a 400 names the events it rejected, only those are discarded
-     * and the rest are sent again, otherwise every event in the request is. A 401 or 403 is not a
-     * rejection of the event, so it never produces this reason: the event stays cached until a
-     * valid token is set up.
+     * and the rest are sent again. When a permanent failure names no event, or the positions do not
+     * describe the body, each record is sent on its own and only a record that fails alone is
+     * discarded. A 401 or 403 is not a rejection of the event, so it never produces this reason:
+     * the event stays cached until a valid token is set up.
      */
     PERMANENTLY_REJECTED,
 

@@ -28,7 +28,17 @@ import java.util.Locale
  */
 private const val MAX_CACHED_RECORDS = 5_000
 
+/**
+ * How long a batch that has used up its delivery attempts stays out of the read, so a body the
+ * API keeps answering 5xx for does not sit at the front of every run. The records stay cached
+ * and are tried again once this passes.
+ */
+internal const val RECORD_DEFER_COOLDOWN_MS = 15 * 60 * 1000L
+
 private const val TAG = "TopsortCache"
+
+/** [pendingRecords] could not list the cache. An empty list would look like a drained cache. */
+internal class CacheUnreadableException : RuntimeException()
 
 /** An event sitting in the cache that has not been delivered. */
 internal data class PendingRecord(
@@ -48,6 +58,31 @@ internal object Cache {
     private lateinit var preferences: SharedPreferences
 
     private var recentRecordId: Long = 0
+
+    /**
+     * Bumped on every [storeEvent]. The delivery worker reads it around each pass and, if it
+     * changed, reads the cache again before reporting success, so an event stored while a pass
+     * was in flight is not left until the next report.
+     */
+    @Volatile
+    private var deliveryGeneration: Long = 0
+
+    /**
+     * Ids stored before [KEY_CACHED_RECORD_IDS] has been written. [storeEvent] cannot build that
+     * list itself: discovering it reads every record. Held only under [indexLock].
+     */
+    private val idsWrittenBeforeIndex = linkedSetOf<Long>()
+
+    /** Serialises the record-id list and the deferred set. Not the Cache monitor: see [enumerationLock]. */
+    private val indexLock = Any()
+
+    /** When set, the next id discovery fails the way a corrupt encrypted entry fails `getAll`. */
+    @VisibleForTesting
+    internal var failEnumerationForTest: Boolean = false
+
+    /** Record ids whose read throws, so a test can simulate one value that will not decrypt. */
+    @VisibleForTesting
+    internal val unreadableRecordsForTest = mutableSetOf<Long>()
 
     /**
      * Bearer token in effect. Persisted by [setup] rather than on assignment, so it is written in
@@ -335,12 +370,21 @@ internal object Cache {
     @VisibleForTesting
     @Synchronized
     fun clearForTests() {
-        preferences.edit().clear().commit()
+        synchronized(indexLock) {
+            preferences.edit().clear().commit()
+            idsWrittenBeforeIndex.clear()
+            unreadableRecordsForTest.clear()
+            failEnumerationForTest = false
+            deliveryGeneration = 0
+        }
         recentRecordId = 0
         token = ""
         rejectedToken = null
         opaqueUserId = ""
     }
+
+    /** Current [deliveryGeneration]. The worker compares this across a pass. */
+    fun deliveryGeneration(): Long = deliveryGeneration
 
     /**
      * Undelivered records, oldest first, at most [limit] of them.
@@ -349,17 +393,14 @@ internal object Cache {
      * never delivered. Each record is read and parsed exactly once - the event type and the
      * timestamp both come out of that single pass, because reading a record decrypts it.
      *
-     * [limit] bounds how many records are parsed and returned per call. It does NOT bound
-     * decryption: enumeration goes through the preferences map, and an encrypted store decrypts
-     * every entry to build it, so the read cost is proportional to the whole backlog regardless of
-     * this value. Measured at ~73ms for 200 records on a mid-range device, and it scales with the
-     * backlog - which is worst on exactly the installs this sweep exists for. Fixing that needs an
-     * enumeration path that does not decrypt; tracked in INTE-2694.
-     *
-     * A record whose JSON cannot be parsed is skipped on its own rather than aborting the
-     * enumeration. Note this does not extend to a record that cannot be DECRYPTED: that failure is
-     * raised while building the preferences map, before any per-record handling is reachable, and
-     * it disables recovery for the whole install. Tracked in INTE-2694 with the cost issue above.
+     * [limit] bounds how many records are parsed and returned per call. Listing the ids does not
+     * decrypt record bodies once [KEY_CACHED_RECORD_IDS] exists. The first read on an older install
+     * still discovers ids through the preferences map, which decrypts every entry, and each record
+     * actually returned is decrypted once when it is parsed. A value that will not decrypt fails
+     * that one read. The others are still returned. If the id list does not exist yet and the map
+     * itself cannot be read, this throws [CacheUnreadableException] rather than returning an empty
+     * list: an empty list is a drained cache, and treating a failed read as one would stop delivery
+     * and skip the capacity bound.
      */
     @Suppress("TooGenericExceptionCaught")
     fun pendingRecords(limit: Int): List<PendingRecord> =
@@ -371,11 +412,9 @@ internal object Cache {
         pendingRecords(limit, capacity)
 
     private fun pendingRecords(limit: Int, capacity: Int): List<PendingRecord> = synchronized(enumerationLock) {
-        val all = try {
-            cachedRecordIds()
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not enumerate cached records", e)
-            return emptyList()
+        val all = when (val loaded = loadRecordIds()) {
+            is RecordIds.Unreadable -> throw CacheUnreadableException()
+            is RecordIds.Ready -> loaded.ids
         }
 
         // Enforce the capacity bound off the enumeration we already paid for. Doing it as a
@@ -387,18 +426,24 @@ internal object Cache {
         // marketplace's attribution window, and whether it is still billable depends on the
         // campaign's charge type - a CPM impression is chargeable long after it can attribute.
         // Both facts live server-side, so nothing is discarded here for being old.
-        val ids = if (all.size > capacity) {
+        //
+        // Deferred records still count toward the bound, and they are the oldest while they are
+        // cooling, so they are evicted first. They are then left out of what is returned, so a
+        // batch that keeps failing does not fill [limit] and hide records behind it.
+        val kept = if (all.size > capacity) {
             val excess = all.take(all.size - capacity)
             discardAll(excess, DiscardReason.CACHE_OVER_CAPACITY)
-            all.drop(excess.size).take(limit)
+            all.drop(excess.size)
         } else {
-            all.take(limit)
+            all
         }
+        val ids = excludingDeferred(kept).take(limit)
 
         val records = mutableListOf<PendingRecord>()
         val uninterpretable = mutableListOf<Long>()
         ids.forEach { recordId ->
             val record = try {
+                if (recordId in unreadableRecordsForTest) error("unreadable record $recordId")
                 parseRecord(recordId)
             } catch (e: Exception) {
                 Log.e(TAG, "Cached record $recordId cannot be read", e)
@@ -430,14 +475,158 @@ internal object Cache {
     /**
      * Record ids currently held in the cache, oldest first.
      *
-     * Production surface: [pendingRecords] enumerates through this, so the sweep depends on it. The
-     * delivery tests also assert on it to see whether a record survived its send.
-     *
-     * Note this reads [preferences] as a whole, which on an encrypted store decrypts every entry -
-     * see the cost note on [pendingRecords].
+     * Delivery tests assert on this to see whether a record survived its send. An unreadable cache
+     * is empty here: [pendingRecords] is what refuses to treat that as a drained cache.
      */
-    fun cachedRecordIds(): List<Long> =
-        preferences.all.keys.mapNotNull(::recordIdOrNull).sorted()
+    fun cachedRecordIds(): List<Long> = when (val loaded = loadRecordIds()) {
+        is RecordIds.Ready -> loaded.ids
+        is RecordIds.Unreadable -> emptyList()
+    }
+
+    private sealed class RecordIds {
+        class Ready(val ids: List<Long>) : RecordIds()
+        data object Unreadable : RecordIds()
+    }
+
+    /**
+     * The id list when it already exists, otherwise the ids discoverable from the preferences map
+     * plus any stored while that list was still absent. Null discovery means the map itself could
+     * not be read. Ids stored after that are still returned, and written down, so a later report
+     * is not stuck behind an entry this process cannot enumerate.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun loadRecordIds(): RecordIds {
+        synchronized(indexLock) {
+            readIndexOrNull()?.let { return RecordIds.Ready(it) }
+        }
+        val discovered = discoverRecordIds()
+        synchronized(indexLock) {
+            readIndexOrNull()?.let { return RecordIds.Ready(it) }
+            if (discovered == null) {
+                if (idsWrittenBeforeIndex.isEmpty()) return RecordIds.Unreadable
+                val known = idsWrittenBeforeIndex.toList().sorted()
+                writeIndex(known)
+                idsWrittenBeforeIndex.clear()
+                return RecordIds.Ready(known)
+            }
+            val merged = (discovered + idsWrittenBeforeIndex).distinct().sorted()
+            writeIndex(merged)
+            idsWrittenBeforeIndex.clear()
+            return RecordIds.Ready(merged)
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    private fun discoverRecordIds(): List<Long>? {
+        if (failEnumerationForTest) {
+            failEnumerationForTest = false
+            return null
+        }
+        return try {
+            preferences.all.keys.mapNotNull(::recordIdOrNull).sorted()
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not enumerate cached records", e)
+            null
+        }
+    }
+
+    /** Null when the id list has never been written. Empty when it has been written and holds nothing. */
+    private fun readIndexOrNull(): List<Long>? {
+        val raw = preferences.getString(KEY_CACHED_RECORD_IDS, null) ?: return null
+        if (raw.isEmpty()) return emptyList()
+        val parts = raw.split(',')
+        val ids = parts.mapNotNull { it.toLongOrNull() }
+        return if (ids.size == parts.size) ids else null
+    }
+
+    private fun writeIndex(ids: List<Long>) {
+        preferences.edit().putString(KEY_CACHED_RECORD_IDS, ids.joinToString(",")).commit()
+    }
+
+    private fun readDeferred(): MutableMap<Long, Long> {
+        val raw = preferences.getString(KEY_DEFERRED_RECORDS, null)
+        if (raw.isNullOrEmpty()) return linkedMapOf()
+        val deferred = linkedMapOf<Long, Long>()
+        raw.split(',').forEach { part ->
+            val bits = part.split(':')
+            if (bits.size != 2) return@forEach
+            val id = bits[0].toLongOrNull() ?: return@forEach
+            val until = bits[1].toLongOrNull() ?: return@forEach
+            deferred[id] = until
+        }
+        return deferred
+    }
+
+    private fun encodeDeferred(deferred: Map<Long, Long>): String =
+        deferred.entries.joinToString(",") { "${it.key}:${it.value}" }
+
+    /** Ids whose cooldown has not elapsed are left out. Expired ones are dropped from the set. */
+    private fun excludingDeferred(ids: List<Long>): List<Long> = synchronized(indexLock) {
+        val deferred = readDeferred()
+        if (deferred.isEmpty()) return ids
+        val now = System.currentTimeMillis()
+        val expired = deferred.filter { it.value <= now }.keys.toList()
+        if (expired.isNotEmpty()) {
+            expired.forEach { deferred.remove(it) }
+            preferences.edit().putString(KEY_DEFERRED_RECORDS, encodeDeferred(deferred)).commit()
+        }
+        ids.filter { it !in deferred }
+    }
+
+    /**
+     * Keeps a batch that has exhausted its attempts from being the oldest thing every later run
+     * sends first. The records stay cached. [pendingRecords] skips them until the cooldown ends.
+     */
+    fun deferRecords(recordIds: Collection<Long>) {
+        if (recordIds.isEmpty()) return
+        synchronized(indexLock) {
+            val until = System.currentTimeMillis() + RECORD_DEFER_COOLDOWN_MS
+            val deferred = readDeferred()
+            recordIds.forEach { deferred[it] = until }
+            preferences.edit().putString(KEY_DEFERRED_RECORDS, encodeDeferred(deferred)).commit()
+        }
+    }
+
+    /** Drops the cooldown so a test can observe the retry without waiting out [RECORD_DEFER_COOLDOWN_MS]. */
+    @VisibleForTesting
+    fun expireDeferredForTest() {
+        synchronized(indexLock) {
+            preferences.edit().remove(KEY_DEFERRED_RECORDS).commit()
+        }
+    }
+
+    /**
+     * Adds an id written straight into the preferences file, past [storeEvent]. Tests plant corrupt
+     * bodies that the public API cannot produce, and those ids still have to be on the list or the
+     * next read will not see them.
+     */
+    @VisibleForTesting
+    fun adoptPlantedRecordForTest(recordId: Long) {
+        synchronized(indexLock) {
+            val index = readIndexOrNull()
+            if (index == null) {
+                idsWrittenBeforeIndex += recordId
+            } else if (recordId !in index) {
+                writeIndex(index + recordId)
+            }
+        }
+    }
+
+    /** Drops [recordIds] from the id list and the deferred set. Caller holds [indexLock]. */
+    private fun forgetIds(recordIds: Collection<Long>, editor: SharedPreferences.Editor) {
+        val gone = recordIds.toSet()
+        val index = readIndexOrNull()
+        if (index != null) {
+            editor.putString(KEY_CACHED_RECORD_IDS, index.filter { it !in gone }.joinToString(","))
+        } else {
+            idsWrittenBeforeIndex.removeAll(gone)
+        }
+        val deferred = readDeferred()
+        if (gone.any { it in deferred }) {
+            gone.forEach { deferred.remove(it) }
+            editor.putString(KEY_DEFERRED_RECORDS, encodeDeferred(deferred))
+        }
+    }
 
     /**
      * Parses a record id out of a preferences key, or null when the key is not a record. Note that
@@ -455,10 +644,7 @@ internal object Cache {
      * event id.
      */
     fun deleteEvent(recordId: Long) {
-        preferences
-            .edit()
-            .remove(recordKey(recordId))
-            .commit()
+        deleteEvents(listOf(recordId))
     }
 
     /**
@@ -503,12 +689,15 @@ internal object Cache {
      */
     fun discardRejected(removed: Collection<Long>, rewritten: Map<Long, String>, count: Int) {
         Log.e(TAG, "Discarding $count rejected event(s): removed=$removed rewritten=${rewritten.keys}")
-        val editor = preferences.edit()
-        removed.forEach { editor.remove(recordKey(it)) }
-        rewritten.forEach { (recordId, json) ->
-            if (preferences.contains(recordKey(recordId))) editor.putString(recordKey(recordId), json)
+        synchronized(indexLock) {
+            val editor = preferences.edit()
+            removed.forEach { editor.remove(recordKey(it)) }
+            rewritten.forEach { (recordId, json) ->
+                if (preferences.contains(recordKey(recordId))) editor.putString(recordKey(recordId), json)
+            }
+            forgetIds(removed, editor)
+            editor.commit()
         }
-        editor.commit()
         notifyDiscarded(DiscardReason.PERMANENTLY_REJECTED, count)
     }
 
@@ -525,9 +714,12 @@ internal object Cache {
     /** Removes several records in one editor, so pruning a backlog is one synchronous write. */
     fun deleteEvents(recordIds: Collection<Long>) {
         if (recordIds.isEmpty()) return
-        val editor = preferences.edit()
-        recordIds.forEach { editor.remove(recordKey(it)) }
-        editor.commit()
+        synchronized(indexLock) {
+            val editor = preferences.edit()
+            recordIds.forEach { editor.remove(recordKey(it)) }
+            forgetIds(recordIds, editor)
+            editor.commit()
+        }
     }
 
     private fun readEvent(recordId: Long): String? {
@@ -555,12 +747,21 @@ internal object Cache {
     @Synchronized
     private fun storeEvent(json: String): Long {
         val recordId = if (recentRecordId < Long.MAX_VALUE) recentRecordId + 1 else 0
+        deliveryGeneration++
 
-        preferences
-            .edit()
-            .putString(recordKey(recordId), json)
-            .putLong(KEY_RECENT_RECORD_ID, recordId)
-            .apply()
+        synchronized(indexLock) {
+            val editor = preferences
+                .edit()
+                .putString(recordKey(recordId), json)
+                .putLong(KEY_RECENT_RECORD_ID, recordId)
+            val index = readIndexOrNull()
+            if (index != null) {
+                editor.putString(KEY_CACHED_RECORD_IDS, (index + recordId).distinct().joinToString(","))
+            } else {
+                idsWrittenBeforeIndex += recordId
+            }
+            editor.apply()
+        }
 
         recentRecordId = recordId
         return recordId

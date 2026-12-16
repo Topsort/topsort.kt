@@ -12,6 +12,16 @@ internal const val KEY_RECORD = "KEY_RECORD_%d"
 internal const val KEY_RECORD_PREFIX = "KEY_RECORD_"
 internal const val KEY_RECENT_RECORD_ID = "KEY_RECORD_ID"
 
+/**
+ * Ids of cached records, oldest first, so delivery can list them without [android.content.SharedPreferences.getAll].
+ * One corrupt value makes `getAll` throw and hides every other record. Absent on installs that have not
+ * listed the cache since this key existed: the first read discovers ids from the map and writes it.
+ */
+internal const val KEY_CACHED_RECORD_IDS = "KEY_CACHED_RECORD_IDS"
+
+/** Record ids skipped until an epoch millis, after a batch exhausted its delivery attempts. */
+internal const val KEY_DEFERRED_RECORDS = "KEY_DEFERRED_RECORDS"
+
 /** Mirrors the top-level key each event model serialises itself under. */
 internal val EVENT_TYPE_BY_JSON_KEY = mapOf(
     "impressions" to EventType.Impression,

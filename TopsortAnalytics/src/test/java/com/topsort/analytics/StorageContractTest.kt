@@ -25,6 +25,8 @@ class StorageContractTest {
         assertThat(KEY_RECORD).isEqualTo("KEY_RECORD_%d")
         assertThat(KEY_RECORD_PREFIX).isEqualTo("KEY_RECORD_")
         assertThat(KEY_RECENT_RECORD_ID).isEqualTo("KEY_RECORD_ID")
+        assertThat(KEY_CACHED_RECORD_IDS).isEqualTo("KEY_CACHED_RECORD_IDS")
+        assertThat(KEY_DEFERRED_RECORDS).isEqualTo("KEY_DEFERRED_RECORDS")
     }
 
     @Test

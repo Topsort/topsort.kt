@@ -126,8 +126,9 @@ internal fun parseEventFailures(body: String?): List<EventFailure>? {
 /**
  * Packs [records], oldest first, into batches of at most [MAX_EVENTS_PER_TYPE] events per array.
  * A record that does not fit waits for a later batch, so records of one type keep their order. A
- * record that holds more than the limit on its own goes in a batch by itself rather than being held
- * back forever; the API will reject it, as it would have alone.
+ * record that holds more than the limit on its own is the only record in its batch. The API rejects
+ * that array with a 400 that names no event, and any other record in the request would be discarded
+ * with it.
  */
 internal fun packBatches(records: List<BatchedRecord>): List<EventBatch> {
     val batches = mutableListOf<EventBatch>()
@@ -135,11 +136,23 @@ internal fun packBatches(records: List<BatchedRecord>): List<EventBatch> {
     while (remaining.isNotEmpty()) {
         val counts = mutableMapOf<String, Int>()
         val full = mutableSetOf<String>()
+        var closed = false
         val (taken, left) = remaining.partition { record ->
+            if (closed) return@partition false
+            val length = record.events.length()
+            val oversized = length > MAX_EVENTS_PER_TYPE
             val count = counts.getOrDefault(record.arrayKey, 0)
-            val fits = record.arrayKey !in full &&
-                (count == 0 || count + record.events.length() <= MAX_EVENTS_PER_TYPE)
-            if (fits) counts[record.arrayKey] = count + record.events.length() else full += record.arrayKey
+            val fits = if (oversized) {
+                counts.isEmpty()
+            } else {
+                record.arrayKey !in full && (count == 0 || count + length <= MAX_EVENTS_PER_TYPE)
+            }
+            if (fits) {
+                counts[record.arrayKey] = count + length
+                if (oversized) closed = true
+            } else {
+                full += record.arrayKey
+            }
             fits
         }
         batches += EventBatch(taken)

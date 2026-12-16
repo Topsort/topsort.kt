@@ -6,6 +6,7 @@ import androidx.work.Worker
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.topsort.analytics.Cache
+import com.topsort.analytics.CacheUnreadableException
 import com.topsort.analytics.EMITTER_WORK_NAME
 
 /**
@@ -38,18 +39,18 @@ internal class PendingEventSweepWorker(
             return Result.retry()
         }
 
-        sweep(workManager)
-        return Result.success()
+        return if (sweep(workManager)) Result.success() else Result.retry()
     }
 
     /**
      * Enqueues delivery when anything is still cached, so a stranded backlog gets another chance.
+     * False when the cache could not be read, so the caller retries instead of treating that as empty.
      *
-     * Nothing client-side decides what is too old to send - Cache bounds the backlog by count, not
+     * Nothing client-side decides what is too old to send. Cache bounds the backlog by count, not
      * age. KEEP makes the enqueue a no-op when delivery is already pending, so the records keep
      * one owner.
      */
-    private fun sweep(workManager: WorkManager) {
+    private fun sweep(workManager: WorkManager): Boolean {
         // Installs upgrading from a version that enqueued onto one shared chain still have work
         // pending under the bare WORK_NAME. KEEP cannot see it - that is a different unique name -
         // so without this a record would have two owners: the surviving chain unit and the batch
@@ -65,10 +66,17 @@ internal class PendingEventSweepWorker(
         // Read the cache here rather than leave it to delivery, which waits for a network:
         // pendingRecords is also where the capacity bound is enforced and unreadable records are
         // pruned, and the backlog grows fastest while offline or while the token is rejected.
-        if (Cache.pendingRecords(MAX_PARSED_PER_SWEEP).isEmpty()) return
+        val pending = try {
+            Cache.pendingRecords(MAX_PARSED_PER_SWEEP)
+        } catch (e: CacheUnreadableException) {
+            Log.e(TAG, "Could not read the cache", e)
+            return false
+        }
+        if (pending.isEmpty()) return true
 
         Log.i(TAG, "Undelivered events are cached; enqueueing delivery")
         EventEmitterWorker.enqueue(workManager)
+        return true
     }
 
     companion object {

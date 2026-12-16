@@ -11,6 +11,7 @@ import androidx.work.testing.WorkManagerTestInitHelper
 import com.topsort.analytics.Analytics
 import com.topsort.analytics.Cache
 import com.topsort.analytics.DiscardReason
+import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.EXTRA_RECORD_ID
 import com.topsort.analytics.EventDiscardListener
 import com.topsort.analytics.UserIdentity
@@ -114,16 +115,33 @@ class EventEmitterWorkerTest {
     // ==================== Rejections ====================
 
     @Test
-    fun a_4xx_that_lists_no_failures_discards_the_whole_batch_counted_in_events() {
+    fun a_4xx_that_names_no_event_is_resent_per_record_and_only_a_lone_failure_is_discarded() {
         Cache.storeImpression(ImpressionEvent(impressions = listOf(getImpressionPromoted(), getImpressionPromoted())))
+        Cache.storeClick(getTestClickEvent())
+        mockService.script(400)
+        mockService.script(400)
+
+        val result = buildWorker().doWork()
+
+        assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(3)
+        assertThat(mockService.sent[1].getJSONArray("impressions").length()).isEqualTo(2)
+        assertThat(mockService.sent[2].has("clicks")).isTrue()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 2)
+    }
+
+    @Test
+    fun a_4xx_that_names_no_event_discards_a_single_record() {
         Cache.storeClick(getTestClickEvent())
         mockService.script(400)
 
         val result = buildWorker().doWork()
 
         assertThat(result).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(1)
         assertThat(Cache.cachedRecordIds()).isEmpty()
-        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 3)
+        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 1)
     }
 
     @Test
@@ -180,16 +198,16 @@ class EventEmitterWorkerTest {
     }
 
     @Test
-    fun failures_that_do_not_describe_the_body_discard_the_whole_batch() {
+    fun failures_that_do_not_describe_the_body_are_resent_per_record() {
         Cache.storeImpression(getTestImpressionEvent())
         Cache.storeImpression(getTestImpressionEvent())
         mockService.script(400, failures("impressions" to listOf(5)))
 
         buildWorker().doWork()
 
-        assertThat(mockService.sent).hasSize(1)
+        assertThat(mockService.sent).hasSize(3)
         assertThat(Cache.cachedRecordIds()).isEmpty()
-        assertThat(discards).containsExactly(DiscardReason.PERMANENTLY_REJECTED to 2)
+        assertThat(discards).isEmpty()
     }
 
     @Test
@@ -216,14 +234,107 @@ class EventEmitterWorkerTest {
     fun a_408_retries_and_keeps_the_batch() = assertRetriesAndKeeps(408)
 
     @Test
-    fun a_5xx_on_the_last_attempt_returns_failure_and_keeps_the_batch() {
-        Cache.storeImpression(getTestImpressionEvent())
+    fun a_5xx_on_the_last_attempt_defers_the_batch_and_sends_what_follows() {
+        Cache.storeImpression(ImpressionEvent(impressions = List(51) { getImpressionPromoted() }))
+        Cache.storeClick(getTestClickEvent())
         mockService.script(500)
 
-        val result = buildWorker(attempt = 4).doWork()
-
-        assertThat(result).isEqualTo(ListenableWorker.Result.failure())
+        assertThat(buildWorker(attempt = 4).doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(2)
+        assertThat(mockService.sent[1].has("clicks")).isTrue()
         assertThat(Cache.cachedRecordIds()).hasSize(1)
+        assertThat(discards).isEmpty()
+
+        mockService.sent.clear()
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).isEmpty()
+
+        Cache.expireDeferredForTest()
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun an_exception_on_the_last_attempt_defers_the_batch() {
+        Cache.storeImpression(getTestImpressionEvent())
+        mockService.shouldThrowException = true
+
+        assertThat(buildWorker(attempt = 4).doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+        assertThat(discards).isEmpty()
+
+        mockService.shouldThrowException = false
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).isEmpty()
+    }
+
+    @Test
+    fun a_failed_enumeration_retries_instead_of_reporting_an_empty_cache() {
+        Cache.failEnumerationForTest = true
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.retry())
+        assertThat(mockService.sent).isEmpty()
+    }
+
+    @Test
+    fun an_event_stored_after_an_unreadable_enumeration_is_still_sent() {
+        Cache.failEnumerationForTest = true
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.retry())
+
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.failEnumerationForTest = true
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun one_unreadable_record_does_not_stop_the_others() {
+        val bad = Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeClick(getTestClickEvent())
+        Cache.unreadableRecordsForTest += bad
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.single().has("clicks")).isTrue()
+        assertThat(mockService.sent.single().has("impressions")).isFalse()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+        assertThat(discards).containsExactly(DiscardReason.UNKNOWN_EVENT_TYPE to 1)
+    }
+
+    @Test
+    fun a_record_that_throws_while_parsing_is_discarded_and_the_rest_is_sent() {
+        EventPipelineHarness.plantRawRecord(
+            recordId = 701,
+            json = """
+                {"impressions":[{"id":"x","occurredAt":"2026-08-20T10:00:00.000Z","opaqueUserId":"u",
+                "entity":{"id":"p","type":"banner"},"placement":{"path":"/"}}]}
+            """.trimIndent(),
+        )
+        Cache.storeClick(getTestClickEvent())
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.single().has("clicks")).isTrue()
+        assertThat(Cache.cachedRecordIds()).doesNotContain(701L)
+        assertThat(discards).containsExactly(DiscardReason.UNPARSEABLE_BODY to 1)
+    }
+
+    @Test
+    fun an_event_stored_while_a_batch_is_sending_goes_out_in_the_same_run() {
+        Cache.storeImpression(getTestImpressionEvent())
+        var stored = false
+        mockService.afterSend = {
+            if (!stored) {
+                stored = true
+                Cache.storeClick(getTestClickEvent())
+            }
+        }
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent.map { it.keys().asSequence().toSet() })
+            .containsExactly(setOf("impressions"), setOf("clicks"))
+        assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
     @Test
@@ -346,6 +457,7 @@ class EventEmitterWorkerTest {
     private class MockAnalyticsService : TopsortAnalyticsHttpService.Service {
         val sent = mutableListOf<JSONObject>()
         var shouldThrowException: Boolean = false
+        var afterSend: (() -> Unit)? = null
 
         /** When set, any other token in effect gets a 401, as the real API would answer. */
         var validToken: String? = null
@@ -361,6 +473,7 @@ class EventEmitterWorkerTest {
                 throw RuntimeException("Mock network exception")
             }
             sent += JSONObject(body)
+            afterSend?.invoke()
             val (code, responseBody) = if (validToken != null && Cache.token != validToken) {
                 401 to null
             } else {
