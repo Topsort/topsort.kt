@@ -49,8 +49,10 @@ every record and pruning writes synchronously.
 One request carries many events, and the API rejects the whole request for one bad event. When the
 400 lists the rejected events (`failures[].eventIndices`), only those are discarded: a record with
 some events rejected is rewritten with the rest, and what is left is sent again at once. That is
-safe because the engine answers a 400 before producing anything. A 4xx that names no event, or
-names positions outside the body, discards the whole request.
+safe because the engine answers a 400 before producing anything. A permanent 4xx that names no
+event, or a 400 whose positions do not describe the body, is sent again one record at a time, and
+only a record that still fails alone is discarded. 401 and 403 keep the records and mark the token
+rejected. 408 and 429 are retried.
 
 Nothing is discarded for being old. Whether a late event still attributes depends on the
 marketplace's attribution window, and whether it is still billable depends on the campaign's charge
