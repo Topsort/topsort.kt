@@ -31,20 +31,37 @@ Event pipeline:
 Analytics.report*()
     │
     ▼
-Cache (SharedPreferences)     ◄── persistent; event body and record counter
-    │                             written in one editor
+Cache (SharedPreferences)     ◄── persistent; one editor writes the body,
+    │                             the counter and a pending id. A report
+    │                             does not rewrite the id list
     ▼
-WorkManager                   ◄── one unique work unit per cached record,
-    │                             network-constrained; a failure is isolated
-    ▼                             to its own event
+WorkManager                   ◄── one unique delivery unit (KEEP), network-
+    │                             constrained; drains the cache in requests of
+    ▼                             up to 50 events per type
 TopsortAnalyticsHttpService   ◄── POST /v2/events
 ```
 
-A record is deleted only once a worker has actually run for it, so anything still in the cache is
-by definition undelivered. `Analytics.setup()` therefore enqueues `PendingEventSweepWorker`, which
-re-enqueues undelivered records — at most `MAX_RESEND_PER_SWEEP` per run, so a large backlog drains
-across several launches. The sweep runs on a WorkManager thread, never inline in `setup()`: reading
-the cache decrypts every record and pruning writes synchronously.
+A record is deleted only once a request carrying it has been answered, so anything still in the
+cache is by definition undelivered. `Analytics.setup()` therefore enqueues `PendingEventSweepWorker`,
+which enforces the capacity bound, prunes unreadable records, and enqueues delivery when anything is
+left. The sweep runs on a WorkManager thread, never inline in `setup()`: reading the cache decrypts
+every record and pruning writes synchronously.
+
+The worker merges that pending buffer into the id list. If the pending value will not decrypt, the
+list stays and the same editor writes a recovery mark. A later read that can enumerate the
+preferences map rebuilds the list from the record bodies and clears the mark. A read that cannot
+reads the ids newer than the list, one key at a time, discards a body that will not read, and sends
+the rest.
+
+One request carries many events, and the API rejects the whole request for one bad event. When the
+400 lists the rejected events (`failures[].eventIndices`), only those are discarded: a record with
+some events rejected is rewritten with the rest, and what is left is sent again at once. That is
+safe because the engine answers a 400 before producing anything. A permanent 4xx that names no
+event, or a 400 whose positions do not describe the body, is sent again one record at a time, and
+only a record that still fails alone is discarded. 401 and 403 keep the records and mark the token
+rejected. 408, 429, a 5xx and an exception while sending are retried, up to 5 attempts. Past that
+the batch is deferred for 15 minutes and the run continues with the records behind it. The deferred
+records stay cached.
 
 Nothing is discarded for being old. Whether a late event still attributes depends on the
 marketplace's attribution window, and whether it is still billable depends on the campaign's charge
@@ -56,9 +73,11 @@ a resource decision, which this side can make correctly, rather than a billing o
 The sweep also deletes a record whose event type cannot be determined — nothing knows which
 endpoint it belongs to, so it can never be sent by anyone.
 
-Events are never enqueued onto a shared work chain. A chain couples unrelated events — work
-appended after a terminal failure never runs, which used to silence an install permanently after a
-single 4xx.
+Delivery is one unique unit, never one unit per record and never a chain. Two units running at once
+could both send a record, and the events API does not deduplicate by event id. A chain couples
+unrelated runs: work appended after a terminal failure never runs, which used to silence an install
+permanently after a single 4xx. Units queued per record by an older version hand over to the
+delivery unit and send nothing themselves.
 
 Package layout:
 - `com.topsort.analytics.Analytics` — main singleton, implements `TopsortAnalytics` interface
@@ -69,7 +88,7 @@ Package layout:
 - `com.topsort.analytics.banners/` — BannerView, BannerConfig (sealed), banner auction helpers
 - `com.topsort.analytics.service/` — HTTP services (AuctionsHttpService interface, implementations)
 - `com.topsort.analytics.core/` — HttpClient, JsonExtensions, RandomGenerator, EventTimestamp
-- `com.topsort.analytics.worker/` — EventEmitterWorker (one work unit per cached event), PendingEventSweepWorker (recovery of undelivered events)
+- `com.topsort.analytics.worker/` — EventEmitterWorker (the single delivery unit), EventBatch (packing records into requests and splitting a batch by the positions a 400 rejects), PendingEventSweepWorker (recovery of undelivered events)
 
 ## SDK Design Principles
 
