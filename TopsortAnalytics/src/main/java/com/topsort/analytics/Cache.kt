@@ -82,9 +82,10 @@ internal object Cache {
 
     /**
      * Set when the pending value will not decrypt. The ids it held are then recovered from the
-     * record bodies, because an existing id list would otherwise hide them. The list is also
-     * removed in the same editor that replaces the value, so a process death before that
-     * recovery still leaves the next launch with nothing to trust but the record bodies.
+     * record bodies, because an existing id list would otherwise hide them. The list stays.
+     * [KEY_RECOVER_RECORD_IDS] is written in the same editor that replaces the value, so a
+     * process death before that recovery still retries it, and a failed enumeration can still
+     * deliver the ids the list already had.
      */
     @Volatile
     private var pendingUnreadable = false
@@ -106,6 +107,10 @@ internal object Cache {
     /** When set, the next id discovery fails the way a corrupt encrypted entry fails `getAll`. */
     @VisibleForTesting
     internal var failEnumerationForTest: Boolean = false
+
+    /** When set, id discovery keeps failing until a test clears it. */
+    @VisibleForTesting
+    internal var blockEnumerationForTest: Boolean = false
 
     /** Metadata keys whose next read fails the way a value that will not decrypt fails `getString`. */
     @VisibleForTesting
@@ -227,10 +232,11 @@ internal object Cache {
             }
             // The copied id list can be a different store's list, and once it exists nothing
             // rediscovers ids from the map. Dropping it makes the next read rebuild it from
-            // every record now in this file. The pending buffer is dropped with it: those ids
-            // are record bodies, and discovery finds the bodies.
+            // every record now in this file. The pending buffer and the recovery mark are
+            // dropped with it: those ids are record bodies, and discovery finds the bodies.
             editor.remove(KEY_CACHED_RECORD_IDS)
             editor.remove(KEY_PENDING_RECORD_IDS)
+            editor.remove(KEY_RECOVER_RECORD_IDS)
             editor.apply()
             synchronized(pendingLock) {
                 pendingIds.clear()
@@ -425,6 +431,7 @@ internal object Cache {
             unreadableRecordsForTest.clear()
             unreadableMetadataKeysForTest.clear()
             failEnumerationForTest = false
+            blockEnumerationForTest = false
             deliveryGeneration = 0
         }
         synchronized(pendingLock) {
@@ -616,24 +623,27 @@ internal object Cache {
     }
 
     /**
-     * When the pending value will not decrypt, rebuild the id list from the record bodies.
-     * Returning the existing list alone would leave every id that had not been merged yet
-     * unsent and uncounted. Null when there is nothing to recover, or the map itself cannot be read.
+     * When the pending value will not decrypt, rebuild the id list from the record bodies and
+     * merge it with the list already stored. Null when there is nothing to recover, or the map
+     * itself cannot be read. The stored list is left in place in that case, so delivery can
+     * still send the ids it already had, and [KEY_RECOVER_RECORD_IDS] makes a later read retry.
      */
     private fun recoverUnreadablePending(): RecordIds? {
         snapshotPending()
-        if (!pendingUnreadable) return null
+        if (!pendingUnreadable && !recoveryOwed()) return null
         val discovered = discoverRecordIds() ?: return null
         val included = synchronized(indexLock) {
             val pendingNow = snapshotPending()
             val base = readIndexOrNull() ?: emptyList()
             pendingUnreadable = false
-            writeIndex((base + discovered + pendingNow).distinct().sorted())
+            writeIndex((base + discovered + pendingNow).distinct().sorted(), clearRecovery = true)
             pendingNow
         }
         removePending(included)
         return RecordIds.Ready(visibleIds())
     }
+
+    private fun recoveryOwed(): Boolean = readMetadata(KEY_RECOVER_RECORD_IDS) != null
 
     /**
      * Merges the pending buffer into [index]. The snapshot is taken under [indexLock], immediately
@@ -709,12 +719,12 @@ internal object Cache {
     private fun dropUnreadPending(writesAtFailure: Long) {
         val editor = synchronized(pendingLock) {
             if (pendingWrites != writesAtFailure) return
-            // Deleting the corrupt value destroys the only record of ids that were not on the
-            // list yet. Drop the list in the same commit, or a process death before recovery
-            // leaves the next launch trusting a list that never had them.
+            // The ids that were only in this value are recovered from the record bodies. The id
+            // list stays, so a failed enumeration can still deliver what it already listed. The
+            // mark makes the next read retry that recovery after a process death.
             preferences.edit()
                 .remove(KEY_PENDING_RECORD_IDS)
-                .remove(KEY_CACHED_RECORD_IDS)
+                .putString(KEY_RECOVER_RECORD_IDS, "1")
         }
         try {
             editor.commit()
@@ -738,9 +748,9 @@ internal object Cache {
             pendingWrites++
             editor.putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(","))
             // This apply replaces the corrupt value with a readable one. The ids it held are
-            // not in the new buffer. Drop the id list here, or a process death before delivery
-            // leaves the next launch trusting a list that never had them.
-            if (unreadable) editor.remove(KEY_CACHED_RECORD_IDS)
+            // not in the new buffer. The mark, not a deleted id list, is what makes a later
+            // read rebuild from the record bodies.
+            if (unreadable) editor.putString(KEY_RECOVER_RECORD_IDS, "1")
             editor.apply()
         }
     }
@@ -790,6 +800,7 @@ internal object Cache {
 
     @Suppress("TooGenericExceptionCaught")
     private fun discoverRecordIds(): List<Long>? {
+        if (blockEnumerationForTest) return null
         if (failEnumerationForTest) {
             failEnumerationForTest = false
             return null
@@ -811,8 +822,10 @@ internal object Cache {
         return if (ids.size == parts.size) ids else null
     }
 
-    private fun writeIndex(ids: List<Long>) {
-        preferences.edit().putString(KEY_CACHED_RECORD_IDS, ids.joinToString(",")).commit()
+    private fun writeIndex(ids: List<Long>, clearRecovery: Boolean = false) {
+        val editor = preferences.edit().putString(KEY_CACHED_RECORD_IDS, ids.joinToString(","))
+        if (clearRecovery) editor.remove(KEY_RECOVER_RECORD_IDS)
+        editor.commit()
     }
 
     private fun readDeferred(): MutableMap<Long, Long> {

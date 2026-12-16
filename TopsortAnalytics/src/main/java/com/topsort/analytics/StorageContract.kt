@@ -29,6 +29,13 @@ internal const val KEY_PENDING_RECORD_IDS = "KEY_PENDING_RECORD_IDS"
 /** Record ids skipped until an epoch millis, after a batch exhausted its delivery attempts. */
 internal const val KEY_DEFERRED_RECORDS = "KEY_DEFERRED_RECORDS"
 
+/**
+ * Set when [KEY_PENDING_RECORD_IDS] could not be decrypted. The next read rebuilds
+ * [KEY_CACHED_RECORD_IDS] from the record bodies and then removes this key. The id list
+ * itself stays, so a read that also cannot enumerate the map still delivers the ids it listed.
+ */
+internal const val KEY_RECOVER_RECORD_IDS = "KEY_RECOVER_RECORD_IDS"
+
 /** Mirrors the top-level key each event model serialises itself under. */
 internal val EVENT_TYPE_BY_JSON_KEY = mapOf(
     "impressions" to EventType.Impression,

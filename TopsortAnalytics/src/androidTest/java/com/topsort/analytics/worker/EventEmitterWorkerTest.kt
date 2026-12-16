@@ -371,14 +371,40 @@ class EventEmitterWorkerTest {
         Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
 
         // The report that first reads the corrupt value replaces it. The process then dies
-        // before delivery, which drops the in-memory recovery flag. The id list has to be gone
-        // already, or the next launch trusts it and the impression stays unsent.
+        // before delivery, which drops the in-memory recovery flag. The id list stays, and the
+        // recovery mark is what makes the next launch rebuild it and send the impression.
+        val index = Cache.persistedRecordIndexForTest()
         Cache.storeClick(getTestClickEvent())
-        assertThat(Cache.persistedRecordIndexForTest()).isNull()
+        assertThat(Cache.persistedRecordIndexForTest()).isEqualTo(index)
         Cache.resetPendingHydrationForTest()
 
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(sentEventCount("clicks")).isEqualTo(2)
+        assertThat(sentEventCount("impressions")).isEqualTo(1)
+        assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun an_unreadable_pending_list_keeps_listed_records_when_discovery_fails() {
+        val click = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(click)
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.resetPendingHydrationForTest()
+        Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
+        Cache.blockEnumerationForTest = true
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(sentEventCount("clicks")).isEqualTo(1)
+        assertThat(sentEventCount("impressions")).isEqualTo(0)
+        assertThat(discards).isEmpty()
+
+        // The process dies before a later read can enumerate. The mark has to still be on disk,
+        // or this launch trusts the id list and the impression stays unsent.
+        Cache.resetPendingHydrationForTest()
+        Cache.blockEnumerationForTest = false
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(sentEventCount("impressions")).isEqualTo(1)
         assertThat(discards).isEmpty()
         assertThat(Cache.cachedRecordIds()).isEmpty()
