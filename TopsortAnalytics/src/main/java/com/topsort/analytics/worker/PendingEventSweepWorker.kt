@@ -6,6 +6,7 @@ import androidx.work.Worker
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.topsort.analytics.Cache
+import com.topsort.analytics.CacheUnreadableException
 import com.topsort.analytics.EMITTER_WORK_NAME
 
 /**
@@ -38,58 +39,50 @@ internal class PendingEventSweepWorker(
             return Result.retry()
         }
 
-        sweep(workManager)
-        return Result.success()
+        return if (sweep(workManager)) Result.success() else Result.retry()
     }
 
     /**
-     * Re-enqueues undelivered records so a stranded backlog gets another chance at delivery.
+     * Enqueues delivery when anything is still cached, so a stranded backlog gets another chance.
+     * False when the cache could not be read, so the caller retries instead of treating that as empty.
      *
-     * It re-enqueues every record it reads. Nothing client-side decides what is too old to send -
-     * Cache bounds the backlog by count, not age - and this worker does not judge what is already
-     * in flight either: it cannot tell "stranded for a week" from "reported a moment ago and
-     * already enqueued", because asking WorkManager whether a record has live work blocks on the
-     * executor this worker is running on. KEEP makes the re-enqueue a no-op for any record that
-     * already has work pending, so the record keeps one owner.
+     * Nothing client-side decides what is too old to send. Cache bounds the backlog by count, not
+     * age. KEEP makes the enqueue a no-op when delivery is already pending, so the records keep
+     * one owner.
      */
-    private fun sweep(workManager: WorkManager) {
+    private fun sweep(workManager: WorkManager): Boolean {
         // Installs upgrading from a version that enqueued onto one shared chain still have work
-        // pending under the bare WORK_NAME. KEEP cannot see it - that is a different unique name
-        // from the per-record WORK_NAME-<id> - so without this a record would have two owners: the
-        // surviving chain unit and the one enqueued below. Per-record units run in parallel, so
-        // both can read the record before either deletes it, and the events API does not
-        // de-duplicate: that is a duplicate counted event, and for CPM campaigns a billed one.
+        // pending under the bare WORK_NAME. KEEP cannot see it - that is a different unique name -
+        // so without this a record would have two owners: the surviving chain unit and the batch
+        // enqueued below. Both can read the record before either deletes it, and the events API
+        // does not de-duplicate: that is a duplicate counted event, and for CPM campaigns a billed
+        // one.
         //
-        // Targets only the legacy chain. Note WORK_NAME is also the TAG on every per-record unit,
-        // so cancelAllWorkByTag(WORK_NAME) would destroy the entire pending queue - cancelling by
-        // unique name is what makes this safe. Idempotent, so it stays after the migration window.
+        // Targets only the legacy chain. Note WORK_NAME is also the TAG on the delivery unit, so
+        // cancelAllWorkByTag(WORK_NAME) would cancel delivery itself - cancelling by unique name is
+        // what makes this safe. Idempotent, so it stays after the migration window.
         workManager.cancelUniqueWork(EMITTER_WORK_NAME)
 
-        // Read the cache even when the token was rejected: pendingRecords is also where the
-        // capacity bound is enforced, and a revoked key is exactly when the backlog grows.
-        val candidates = Cache.pendingRecords(MAX_RESEND_PER_SWEEP).let {
-            if (Cache.isTokenRejected()) {
-                // The backlog would most likely get the same 401 again, so send only the oldest
-                // record. Without that probe nothing could ever clear the mark, and a 401 for a key
-                // that still works would silence an install that keeps passing the same key.
-                Log.i(TAG, "Token was rejected by the events API; resending one event as a probe")
-                it.take(1)
-            } else {
-                it
-            }
+        // Read the cache here rather than leave it to delivery, which waits for a network:
+        // pendingRecords is also where the capacity bound is enforced and unreadable records are
+        // pruned, and the backlog grows fastest while offline or while the token is rejected.
+        val pending = try {
+            Cache.pendingRecords(MAX_PARSED_PER_SWEEP)
+        } catch (e: CacheUnreadableException) {
+            Log.e(TAG, "Could not read the cache", e)
+            return false
         }
-        if (candidates.isEmpty()) return
+        if (pending.isEmpty()) return true
 
-        Log.i(TAG, "Re-enqueueing ${candidates.size} undelivered cached event(s)")
-        candidates.forEach {
-            EventEmitterWorker.enqueue(workManager, it.recordId, it.eventType)
-        }
+        Log.i(TAG, "Undelivered events are cached; enqueueing delivery")
+        EventEmitterWorker.enqueue(workManager)
+        return true
     }
 
     companion object {
         private const val TAG = "TopsortSweepWorker"
 
-        /** Upper bound on how many cached records one sweep reads and re-enqueues. */
-        private const val MAX_RESEND_PER_SWEEP = 100
+        /** Upper bound on how many cached records one sweep parses, and so can prune. */
+        private const val MAX_PARSED_PER_SWEEP = 100
     }
 }

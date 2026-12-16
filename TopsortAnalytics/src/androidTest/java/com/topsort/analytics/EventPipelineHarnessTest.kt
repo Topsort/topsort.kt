@@ -65,11 +65,9 @@ class EventPipelineHarnessTest {
      * The drain has to keep going while work is still becoming releasable, not release whatever
      * happened to be ENQUEUED when it was called.
      *
-     * Regression: a single release pass delivered exactly one of these two events. Events share a
-     * work chain at this point in the stack, so the second was BLOCKED at snapshot time and left
-     * stranded - which in a delivery test would have looked like the pipeline dropping an event.
-     * Per-record work units remove the chain, after which one pass would suffice; this pins the
-     * harness against the shape it is written for.
+     * Regression: a single release pass delivered exactly one of these two events, back when events
+     * shared a work chain and the second was BLOCKED at snapshot time. Both now go out in one
+     * request; this pins that neither is stranded.
      */
     @Test
     fun releasing_constraints_drains_every_pending_event() {
@@ -84,12 +82,12 @@ class EventPipelineHarnessTest {
 
         EventPipelineHarness.runPendingEventWork()
 
-        assertThat(fake.impressionsSent).hasSize(2)
+        assertThat(fake.impressionsSent.flatMap { it.impressions }).hasSize(2)
     }
 
     @Test
-    fun a_scripted_four_hundred_makes_the_event_work_fail() {
-        fake.scriptNext(FakeAnalyticsHttpService.BAD_REQUEST_CODE)
+    fun a_scripted_four_oh_one_makes_the_event_work_fail() {
+        fake.scriptNext(401)
 
         Analytics.reportImpressionPromoted(
             resolvedBidId = "bid-3",

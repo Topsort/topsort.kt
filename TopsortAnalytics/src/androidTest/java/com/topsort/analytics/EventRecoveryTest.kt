@@ -93,34 +93,34 @@ class EventRecoveryTest {
 
     /**
      * A revoked key that never changes must not resend the whole backlog on every launch: each
-     * event would get the same 401. The sweep sends one record as a probe instead.
+     * event would get the same 401. Delivery sends one record as a probe instead.
      */
     @Test
     fun a_sweep_resends_one_probe_while_the_token_is_the_one_that_got_a_401() {
         setUpWith()
-        fake.scriptNext(401, 401, 401)
+        fake.scriptNext(401)
         reportImpression("bid-revoked-1")
         reportImpression("bid-revoked-2")
         reportImpression("bid-revoked-3")
         EventPipelineHarness.runPendingEventWork()
-        assertThat(fake.impressionsSent).hasSize(3)
+        assertThat(fake.impressionsSent.map { it.impressions.size }).containsExactly(3)
 
         fake.scriptNext(401)
         setUpAgain()
         EventPipelineHarness.runPendingEventWork()
 
-        assertThat(fake.impressionsSent).hasSize(4)
+        assertThat(fake.impressionsSent.map { it.impressions.size }).containsExactly(3, 1)
         assertThat(Cache.cachedRecordIds()).hasSize(3)
     }
 
     /**
      * A 401 for a key that still works must not silence an install that keeps passing that key.
-     * The probe gets through, and the next sweep drains the rest.
+     * The probe gets through, and the same run drains the rest.
      */
     @Test
     fun a_probe_that_succeeds_resumes_draining_the_backlog() {
         setUpWith()
-        fake.scriptNext(401, 401, 401)
+        fake.scriptNext(401)
         reportImpression("bid-blip-1")
         reportImpression("bid-blip-2")
         reportImpression("bid-blip-3")
@@ -128,12 +128,8 @@ class EventRecoveryTest {
 
         setUpAgain()
         EventPipelineHarness.runPendingEventWork()
-        assertThat(Cache.cachedRecordIds()).hasSize(2)
 
-        setUpAgain()
-        EventPipelineHarness.runPendingEventWork()
-
-        assertThat(fake.impressionsSent).hasSize(6)
+        assertThat(fake.impressionsSent.map { it.impressions.size }).containsExactly(3, 1, 2)
         assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 

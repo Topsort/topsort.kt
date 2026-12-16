@@ -105,8 +105,11 @@ internal object EventPipelineHarness {
      * this would then be writing to a different file entirely - so the plant is verified through
      * Cache itself before the test proceeds.
      */
-    fun plantRawRecord(recordId: Long, json: String) {
+    fun plantRawRecord(recordId: Long, json: String, adopt: Boolean = true) {
         rawPreferences().edit().putString(rawRecordKey(recordId), json).commit()
+        if (!adopt) return
+        // The body is written past storeEvent, so it is not on the id list until this adopts it.
+        Cache.adoptPlantedRecordForTest(recordId)
         check(recordId in Cache.cachedRecordIds()) {
             "planted record $recordId is not visible to Cache - the test is writing to a " +
                 "different store than the one under test"
@@ -201,8 +204,15 @@ internal object EventPipelineHarness {
  */
 internal class FakeAnalyticsHttpService : TopsortAnalyticsHttpService.Service {
 
-    /** Every event handed to the service, oldest first. */
+    /**
+     * Every event handed to the service, oldest first: one typed event per array of each request,
+     * so a request carrying impressions and clicks adds an [ImpressionEvent] and a [ClickEvent].
+     */
     val sent = mutableListOf<Any>()
+
+    /** Number of requests sent, whatever they held. */
+    var requestCount = 0
+        private set
 
     private val scriptedCodes = ArrayDeque<Int>()
     private val defaultCode = SUCCESS_CODE
@@ -221,21 +231,23 @@ internal class FakeAnalyticsHttpService : TopsortAnalyticsHttpService.Service {
         return impressionsSent.flatMap { it.impressions }.map { it.resolvedBidId }
     }
 
-    override fun reportImpression(impressionEvent: ImpressionEvent): HttpResponse =
-        record(impressionEvent)
+    override fun reportEvents(body: String): HttpResponse {
+        val json = JSONObject(body)
+        if (json.has("impressions")) sent += ImpressionEvent.fromJson(body)!!
+        if (json.has("clicks")) sent += ClickEvent.fromJson(body)!!
+        if (json.has("purchases")) sent += PurchaseEvent.fromJson(body)!!
+        if (json.has("pageviews")) sent += PageViewEvent.fromJson(body)!!
+        if (json.has("renders")) sent += RenderEvent.fromJson(body)!!
+        return respond()
+    }
 
-    override fun reportClick(clickEvent: ClickEvent): HttpResponse = record(clickEvent)
-
-    override fun reportPurchase(purchaseEvent: PurchaseEvent): HttpResponse = record(purchaseEvent)
-
-    override fun reportPageView(pageViewEvent: PageViewEvent): HttpResponse = record(pageViewEvent)
-
-    override fun reportRender(renderEvent: RenderEvent): HttpResponse = record(renderEvent)
-
-    override fun reportEvent(event: Event): HttpResponse = record(event)
-
-    private fun record(event: Any): HttpResponse {
+    override fun reportEvent(event: Event): HttpResponse {
         sent += event
+        return respond()
+    }
+
+    private fun respond(): HttpResponse {
+        requestCount++
         val code = scriptedCodes.removeFirstOrNull() ?: defaultCode
         return HttpResponse(code = code, message = "scripted $code")
     }

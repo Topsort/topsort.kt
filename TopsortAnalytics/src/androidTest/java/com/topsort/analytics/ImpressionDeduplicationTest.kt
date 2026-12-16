@@ -118,7 +118,7 @@ class ImpressionDeduplicationTest {
         }
         EventPipelineHarness.runPendingEventWork()
 
-        assertThat(fake.sent.filterIsInstance<com.topsort.analytics.model.ClickEvent>()).hasSize(3)
+        assertThat(fake.sent.filterIsInstance<com.topsort.analytics.model.ClickEvent>().flatMap { it.clicks }).hasSize(3)
     }
 
     /**

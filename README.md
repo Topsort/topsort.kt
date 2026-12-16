@@ -143,8 +143,8 @@ Analytics.reportRender(
 ```
 
 To report several renders at once, build them with `Render.Factory` and pass them to
-`Analytics.reportRenders(list)`. A list longer than 50 is split into events of at most 50, each
-delivered independently.
+`Analytics.reportRenders(list)`. A list longer than 50 is split into events of at most 50, the
+most the API accepts of one type in a request.
 
 ### Impressions
 
@@ -175,7 +175,8 @@ recomposition. `BannerView` handles that itself: it reports only once the banner
 visible window and not clipped away. The record of reported bids is cleared when `setup`
 switches to a different user. To report several impressions at once (a list screen, say),
 build them with `Impression.Factory` and pass them to `Analytics.reportImpressions(list)`. A
-list longer than 50 is split into events of at most 50, each delivered independently.
+list longer than 50 is split into events of at most 50, the most the API accepts of one type in a
+request.
 
 **Organic impression** (non-promoted content):
 
@@ -499,17 +500,21 @@ The sample app's `JavaSampleActivity.java` reports impressions, clicks and purch
 
 A `report*` call hands the event to a persistent cache and returns; the network send happens
 later, off the main thread, and is retried on failure - across being offline, and on the next
-launch if it keeps failing. Events are never dropped for being old. The only drops are the ones
+launch if it keeps failing. Cached events are sent together, oldest first, up to 50 of each type
+per request. Events are never dropped for being old. The only drops are the ones
 [Error Handling](#error-handling) describes, and each is reported to
 `Analytics.eventDiscardListener`.
 
 ## Error Handling
 
 Events the SDK gives up on are logged and dropped: rejected by the API with a 4xx (429 and 408
-are retried instead; 401 and 403 keep the event cached, and while the key stays rejected each
-`setup()` resends only the oldest one, so fix the key and call `setup()` again. Once a send succeeds
-the backlog drains at most 100 events per `setup()`, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
-form it can no longer read. To count that loss yourself, register a listener; it runs on
+are retried instead; 401 and 403 keep the events cached, and while the key stays rejected each
+delivery attempt resends only the oldest one, so fix the key and call `setup()` again. Once a send
+succeeds the rest of the backlog follows, oldest first), evicted as the oldest once the cache passes 5,000 records, or stored in a
+form it can no longer read. When a 400 names the events it rejected, only those are dropped, each
+is logged with the field and rule at fault, and the rest of the request is sent again. A 4xx that
+names no event, or a 400 whose positions do not match the request, is sent again one record at a time,
+and only a record that still fails on its own is dropped. To count that loss yourself, register a listener; it runs on
 the SDK's worker thread, so keep it quick and capture no `Context`:
 
 ```kotlin

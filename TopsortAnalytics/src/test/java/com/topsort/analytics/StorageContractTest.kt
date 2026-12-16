@@ -25,14 +25,17 @@ class StorageContractTest {
         assertThat(KEY_RECORD).isEqualTo("KEY_RECORD_%d")
         assertThat(KEY_RECORD_PREFIX).isEqualTo("KEY_RECORD_")
         assertThat(KEY_RECENT_RECORD_ID).isEqualTo("KEY_RECORD_ID")
+        assertThat(KEY_CACHED_RECORD_IDS).isEqualTo("KEY_CACHED_RECORD_IDS")
+        assertThat(KEY_PENDING_RECORD_IDS).isEqualTo("KEY_PENDING_RECORD_IDS")
+        assertThat(KEY_DEFERRED_RECORDS).isEqualTo("KEY_DEFERRED_RECORDS")
     }
 
     @Test
     fun `work names and input data keys`() {
         assertThat(EMITTER_WORK_NAME).isEqualTo("TopsortAnalyticsReporter")
+        assertThat(EMITTER_BATCH_WORK_NAME).isEqualTo("TopsortAnalyticsReporter-batch")
         assertThat(SWEEP_WORK_NAME).isEqualTo("TopsortAnalyticsPendingSweep")
         assertThat(EXTRA_RECORD_ID).isEqualTo("EXTRA_RECORD_ID")
-        assertThat(EXTRA_EVENT_TYPE).isEqualTo("EXTRA_EVENT_TYPE")
     }
 
     @Test
