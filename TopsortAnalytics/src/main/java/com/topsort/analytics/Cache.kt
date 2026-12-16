@@ -68,12 +68,26 @@ internal object Cache {
     private var deliveryGeneration: Long = 0
 
     /**
-     * Ids stored before [KEY_CACHED_RECORD_IDS] has been written. [storeEvent] cannot build that
-     * list itself: discovering it reads every record. Held only under [indexLock].
+     * Ids stored since the id list was last written. [storeEvent] appends here, on the caller's
+     * thread, and the worker merges the buffer into [KEY_CACHED_RECORD_IDS]. Held only under
+     * [pendingLock].
      */
-    private val idsWrittenBeforeIndex = linkedSetOf<Long>()
+    private val pendingIds = linkedSetOf<Long>()
 
-    /** Serialises the record-id list and the deferred set. Not the Cache monitor: see [enumerationLock]. */
+    /** False until [pendingIds] has been loaded from [KEY_PENDING_RECORD_IDS] in this process. */
+    private var pendingHydrated = false
+
+    /**
+     * Guards [pendingIds] only. Not held across a commit of the id list or a record delete:
+     * [storeEvent] takes it on the caller's thread, and those commits belong to worker threads.
+     */
+    private val pendingLock = Any()
+
+    /**
+     * Serialises the record-id list and the deferred set. Not the Cache monitor, and not taken
+     * by [storeEvent]: this lock is held across the synchronous commits that delete or rewrite
+     * the list. See [enumerationLock].
+     */
     private val indexLock = Any()
 
     /** When set, the next id discovery fails the way a corrupt encrypted entry fails `getAll`. */
@@ -194,7 +208,17 @@ internal object Cache {
                     is Float -> editor.putFloat(key, value)
                 }
             }
+            // The copied id list can be a different store's list, and once it exists nothing
+            // rediscovers ids from the map. Dropping it makes the next read rebuild it from
+            // every record now in this file. The pending buffer is dropped with it: those ids
+            // are record bodies, and discovery finds the bodies.
+            editor.remove(KEY_CACHED_RECORD_IDS)
+            editor.remove(KEY_PENDING_RECORD_IDS)
             editor.apply()
+            synchronized(pendingLock) {
+                pendingIds.clear()
+                pendingHydrated = true
+            }
             plaintext.edit().clear().apply()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to migrate plaintext preferences", e)
@@ -370,18 +394,40 @@ internal object Cache {
     @VisibleForTesting
     @Synchronized
     fun clearForTests() {
+        // Release [pendingLock] before taking [indexLock]. A flush holds [indexLock] and then
+        // [pendingLock]; nesting them the other way here would deadlock a test that clears the
+        // cache while a worker is reading it.
+        synchronized(pendingLock) {
+            pendingIds.clear()
+            pendingHydrated = true
+        }
         synchronized(indexLock) {
             preferences.edit().clear().commit()
-            idsWrittenBeforeIndex.clear()
             unreadableRecordsForTest.clear()
             failEnumerationForTest = false
             deliveryGeneration = 0
+        }
+        synchronized(pendingLock) {
+            pendingIds.clear()
+            pendingHydrated = true
         }
         recentRecordId = 0
         token = ""
         rejectedToken = null
         opaqueUserId = ""
     }
+
+    /** Runs the plaintext migration again. Tests use it to plant a second store. */
+    @VisibleForTesting
+    @Synchronized
+    fun remigratePlaintextForTest() {
+        migrateFromPlaintextPreferences(applicationContext)
+    }
+
+    /** The id list as stored, or null when discovery has not published one. */
+    @VisibleForTesting
+    fun persistedRecordIndexForTest(): String? =
+        synchronized(indexLock) { preferences.getString(KEY_CACHED_RECORD_IDS, null) }
 
     /** Current [deliveryGeneration]. The worker compares this across a pass. */
     fun deliveryGeneration(): Long = deliveryGeneration
@@ -489,30 +535,96 @@ internal object Cache {
     }
 
     /**
-     * The id list when it already exists, otherwise the ids discoverable from the preferences map
-     * plus any stored while that list was still absent. Null discovery means the map itself could
-     * not be read. Ids stored after that are still returned, and written down, so a later report
-     * is not stuck behind an entry this process cannot enumerate.
+     * The id list when it already exists, plus anything still in the pending buffer. Otherwise the
+     * ids discoverable from the preferences map, merged with that buffer. Null discovery means the
+     * map itself could not be read. Ids stored after that are still returned, and the list is left
+     * unwritten: publishing a partial list would hide every record the failed read could not see.
      */
     @Suppress("TooGenericExceptionCaught")
     private fun loadRecordIds(): RecordIds {
-        synchronized(indexLock) {
-            readIndexOrNull()?.let { return RecordIds.Ready(it) }
-        }
+        synchronized(indexLock) { readIndexOrNull() }?.let { return RecordIds.Ready(flushPending(it)) }
         val discovered = discoverRecordIds()
-        synchronized(indexLock) {
-            readIndexOrNull()?.let { return RecordIds.Ready(it) }
-            if (discovered == null) {
-                if (idsWrittenBeforeIndex.isEmpty()) return RecordIds.Unreadable
-                val known = idsWrittenBeforeIndex.toList().sorted()
-                writeIndex(known)
-                idsWrittenBeforeIndex.clear()
-                return RecordIds.Ready(known)
-            }
-            val merged = (discovered + idsWrittenBeforeIndex).distinct().sorted()
-            writeIndex(merged)
-            idsWrittenBeforeIndex.clear()
-            return RecordIds.Ready(merged)
+        val raced = synchronized(indexLock) { readIndexOrNull() }
+        if (raced != null) return RecordIds.Ready(flushPending(raced))
+        if (discovered == null) {
+            val pending = snapshotPending().sorted()
+            val again = synchronized(indexLock) { readIndexOrNull() }
+            if (again != null) return RecordIds.Ready(flushPending(again))
+            return if (pending.isEmpty()) RecordIds.Unreadable else RecordIds.Ready(pending)
+        }
+        val included = synchronized(indexLock) {
+            val current = readIndexOrNull()
+            if (current != null) return@synchronized null
+            val pendingNow = snapshotPending()
+            writeIndex((discovered + pendingNow).distinct().sorted())
+            pendingNow
+        }
+        if (included == null) {
+            val current = synchronized(indexLock) { readIndexOrNull() } ?: discovered
+            return RecordIds.Ready(flushPending(current))
+        }
+        removePending(included)
+        return RecordIds.Ready(visibleIds())
+    }
+
+    /**
+     * Merges the pending buffer into [index]. The snapshot is taken under [indexLock], immediately
+     * before the write, so a second flush cannot publish a stale list over a newer one. Ids stored
+     * during the write stay in the buffer and are included in the result.
+     */
+    private fun flushPending(index: List<Long>): List<Long> {
+        if (snapshotPending().isEmpty()) return index
+        val included = synchronized(indexLock) {
+            val current = readIndexOrNull() ?: index
+            val pendingNow = snapshotPending()
+            if (pendingNow.isEmpty()) return@synchronized emptyList()
+            val merged = (current + pendingNow).distinct()
+            if (merged != current) writeIndex(merged)
+            pendingNow
+        }
+        removePending(included)
+        return visibleIds()
+    }
+
+    private fun visibleIds(): List<Long> {
+        val index = synchronized(indexLock) { readIndexOrNull() }.orEmpty()
+        return (index + snapshotPending()).distinct()
+    }
+
+    private fun snapshotPending(): List<Long> = synchronized(pendingLock) {
+        hydratePendingLocked()
+        pendingIds.toList()
+    }
+
+    /** Caller holds [pendingLock]. */
+    private fun hydratePendingLocked() {
+        if (pendingHydrated) return
+        val raw = preferences.getString(KEY_PENDING_RECORD_IDS, null)
+        if (!raw.isNullOrEmpty()) {
+            raw.split(',').forEach { part -> part.toLongOrNull()?.let { pendingIds.add(it) } }
+        }
+        pendingHydrated = true
+    }
+
+    /** Appends [recordId] and applies [editor], which also carries the record body. */
+    private fun appendPending(recordId: Long, editor: SharedPreferences.Editor) {
+        synchronized(pendingLock) {
+            hydratePendingLocked()
+            pendingIds.add(recordId)
+            editor.putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(","))
+            editor.apply()
+        }
+    }
+
+    /** Drops ids that are now on the id list, keeping any stored after [ids] was snapshotted. */
+    private fun removePending(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val gone = ids.toSet()
+        synchronized(pendingLock) {
+            hydratePendingLocked()
+            if (pendingIds.none { it in gone }) return
+            pendingIds.removeAll(gone)
+            preferences.edit().putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(",")).commit()
         }
     }
 
@@ -602,14 +714,7 @@ internal object Cache {
      */
     @VisibleForTesting
     fun adoptPlantedRecordForTest(recordId: Long) {
-        synchronized(indexLock) {
-            val index = readIndexOrNull()
-            if (index == null) {
-                idsWrittenBeforeIndex += recordId
-            } else if (recordId !in index) {
-                writeIndex(index + recordId)
-            }
-        }
+        appendPending(recordId, preferences.edit())
     }
 
     /** Drops [recordIds] from the id list and the deferred set. Caller holds [indexLock]. */
@@ -618,8 +723,6 @@ internal object Cache {
         val index = readIndexOrNull()
         if (index != null) {
             editor.putString(KEY_CACHED_RECORD_IDS, index.filter { it !in gone }.joinToString(","))
-        } else {
-            idsWrittenBeforeIndex.removeAll(gone)
         }
         val deferred = readDeferred()
         if (gone.any { it in deferred }) {
@@ -698,6 +801,7 @@ internal object Cache {
             forgetIds(removed, editor)
             editor.commit()
         }
+        removePending(removed)
         notifyDiscarded(DiscardReason.PERMANENTLY_REJECTED, count)
     }
 
@@ -720,6 +824,7 @@ internal object Cache {
             forgetIds(recordIds, editor)
             editor.commit()
         }
+        removePending(recordIds)
     }
 
     private fun readEvent(recordId: Long): String? {
@@ -738,31 +843,24 @@ internal object Cache {
     )
 
     /**
-     * Writes an event and the record counter in a single editor so the two cannot tear apart.
+     * Writes an event, the record counter, and the pending id in a single editor so the three
+     * cannot tear apart.
      *
-     * The counter used to be committed synchronously before the event was applied asynchronously,
-     * so a process death in between left the counter advanced with no record behind it. The worker
-     * enqueued for that id then found nothing and dropped the event silently.
+     * The id list itself is not touched here. Rewriting it decrypts and re-encrypts every cached
+     * id, and the worker holds [indexLock] across the commits that do that. This runs on the
+     * caller's thread, so it only appends to the short pending buffer. The worker merges that
+     * buffer into the list. The id is on disk in the same editor as the body, so a process death
+     * before the merge still leaves it for the next launch.
      */
     @Synchronized
     private fun storeEvent(json: String): Long {
         val recordId = if (recentRecordId < Long.MAX_VALUE) recentRecordId + 1 else 0
         deliveryGeneration++
-
-        synchronized(indexLock) {
-            val editor = preferences
-                .edit()
-                .putString(recordKey(recordId), json)
-                .putLong(KEY_RECENT_RECORD_ID, recordId)
-            val index = readIndexOrNull()
-            if (index != null) {
-                editor.putString(KEY_CACHED_RECORD_IDS, (index + recordId).distinct().joinToString(","))
-            } else {
-                idsWrittenBeforeIndex += recordId
-            }
-            editor.apply()
-        }
-
+        val editor = preferences
+            .edit()
+            .putString(recordKey(recordId), json)
+            .putLong(KEY_RECENT_RECORD_ID, recordId)
+        appendPending(recordId, editor)
         recentRecordId = recordId
         return recordId
     }

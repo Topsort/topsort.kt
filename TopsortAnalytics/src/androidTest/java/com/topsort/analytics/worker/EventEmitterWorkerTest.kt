@@ -1,10 +1,12 @@
 package com.topsort.analytics.worker
 
+import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.Configuration
 import androidx.work.Data
 import androidx.work.ListenableWorker
+import androidx.work.WorkInfo
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
@@ -14,6 +16,9 @@ import com.topsort.analytics.DiscardReason
 import com.topsort.analytics.EventPipelineHarness
 import com.topsort.analytics.EXTRA_RECORD_ID
 import com.topsort.analytics.EventDiscardListener
+import com.topsort.analytics.KEY_CACHED_RECORD_IDS
+import com.topsort.analytics.KEY_TOKEN
+import com.topsort.analytics.PREFERENCES_NAME
 import com.topsort.analytics.UserIdentity
 import com.topsort.analytics.core.HttpResponse
 import com.topsort.analytics.getImpressionPromoted
@@ -291,6 +296,55 @@ class EventEmitterWorkerTest {
     }
 
     @Test
+    fun a_failed_enumeration_does_not_publish_a_partial_index() {
+        EventPipelineHarness.plantRawRecord(
+            recordId = 50,
+            json = getTestImpressionEvent().toJsonObject().toString(),
+            adopt = false,
+        )
+        Cache.failEnumerationForTest = true
+        Cache.storeClick(getTestClickEvent())
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(mockService.sent.single().has("clicks")).isTrue()
+        assertThat(Cache.persistedRecordIndexForTest()).isNull()
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(mockService.sent).hasSize(2)
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun a_report_appends_a_pending_id_without_rewriting_the_index() {
+        Cache.storeImpression(getTestImpressionEvent())
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+        val index = Cache.persistedRecordIndexForTest()
+
+        Cache.storeClick(getTestClickEvent())
+
+        assertThat(Cache.persistedRecordIndexForTest()).isEqualTo(index)
+        assertThat(Cache.cachedRecordIds()).hasSize(2)
+    }
+
+    @Test
+    fun migration_drops_a_copied_id_list_so_every_record_is_listed() {
+        val kept = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(kept)
+        context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TOKEN, "plaintext-token")
+            .putString("KEY_RECORD_4242", "{}")
+            .putString(KEY_CACHED_RECORD_IDS, "4242")
+            .commit()
+
+        Cache.remigratePlaintextForTest()
+
+        assertThat(Cache.persistedRecordIndexForTest()).isNull()
+        assertThat(Cache.cachedRecordIds()).containsExactly(kept, 4242L)
+    }
+
+    @Test
     fun one_unreadable_record_does_not_stop_the_others() {
         val bad = Cache.storeImpression(getTestImpressionEvent())
         Cache.storeClick(getTestClickEvent())
@@ -335,6 +389,31 @@ class EventEmitterWorkerTest {
         assertThat(mockService.sent.map { it.keys().asSequence().toSet() })
             .containsExactly(setOf("impressions"), setOf("clicks"))
         assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun a_stopped_worker_sends_nothing() {
+        Cache.storeImpression(getTestImpressionEvent())
+        val worker = buildWorker()
+        worker.stop(WorkInfo.STOP_REASON_QUOTA)
+
+        assertThat(worker.doWork()).isEqualTo(ListenableWorker.Result.retry())
+        assertThat(mockService.sent).isEmpty()
+        assertThat(Cache.cachedRecordIds()).hasSize(1)
+    }
+
+    @Test
+    fun a_stopped_worker_does_not_keep_resending_a_batch_record_by_record() {
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.storeClick(getTestClickEvent())
+        mockService.script(400)
+        val worker = buildWorker()
+        mockService.afterSend = { worker.stop(WorkInfo.STOP_REASON_QUOTA) }
+
+        assertThat(worker.doWork()).isEqualTo(ListenableWorker.Result.retry())
+        assertThat(mockService.sent).hasSize(1)
+        assertThat(Cache.cachedRecordIds()).hasSize(2)
+        assertThat(discards).isEmpty()
     }
 
     @Test

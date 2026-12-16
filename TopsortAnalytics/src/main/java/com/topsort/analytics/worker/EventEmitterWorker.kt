@@ -52,6 +52,10 @@ internal class EventEmitterWorker(
         }
 
         repeat(MAX_READS_PER_RUN) {
+            // A stopped thread is not interrupted. WorkManager may already be running another
+            // unit over this cache, and the events API does not deduplicate, so this one stops
+            // before the next read or send.
+            if (isStopped) return Result.retry()
             val generation = Cache.deliveryGeneration()
             val pending = try {
                 Cache.pendingRecords(MAX_RECORDS_PER_READ).let {
@@ -69,7 +73,13 @@ internal class EventEmitterWorker(
                 // One stored after this check still waits for the next report or setup().
                 if (Cache.deliveryGeneration() == generation) return Result.success()
             } else {
-                packBatches(pending.mapNotNull(::readRecord)).forEach { batch ->
+                val records = mutableListOf<BatchedRecord>()
+                for (record in pending) {
+                    if (isStopped) return Result.retry()
+                    readRecord(record)?.let { records += it }
+                }
+                for (batch in packBatches(records)) {
+                    if (isStopped) return Result.retry()
                     deliver(batch)?.let { return it }
                 }
             }
@@ -108,6 +118,7 @@ internal class EventEmitterWorker(
     private fun deliver(first: EventBatch): Result? {
         var batch = first
         while (batch.records.isNotEmpty()) {
+            if (isStopped) return Result.retry()
             val sentWith = Cache.token
             val response = try {
                 TopsortAnalyticsHttpService.service.reportEvents(batch.toJsonObject().toString())
@@ -167,6 +178,7 @@ internal class EventEmitterWorker(
             return null
         }
         for (record in batch.records) {
+            if (isStopped) return Result.retry()
             deliver(EventBatch(listOf(record)))?.let { return it }
         }
         return null

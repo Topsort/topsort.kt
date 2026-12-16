@@ -105,8 +105,9 @@ internal object EventPipelineHarness {
      * this would then be writing to a different file entirely - so the plant is verified through
      * Cache itself before the test proceeds.
      */
-    fun plantRawRecord(recordId: Long, json: String) {
+    fun plantRawRecord(recordId: Long, json: String, adopt: Boolean = true) {
         rawPreferences().edit().putString(rawRecordKey(recordId), json).commit()
+        if (!adopt) return
         // The body is written past storeEvent, so it is not on the id list until this adopts it.
         Cache.adoptPlantedRecordForTest(recordId)
         check(recordId in Cache.cachedRecordIds()) {

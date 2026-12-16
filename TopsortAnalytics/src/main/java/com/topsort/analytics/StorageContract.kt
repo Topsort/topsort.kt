@@ -16,8 +16,15 @@ internal const val KEY_RECENT_RECORD_ID = "KEY_RECORD_ID"
  * Ids of cached records, oldest first, so delivery can list them without [android.content.SharedPreferences.getAll].
  * One corrupt value makes `getAll` throw and hides every other record. Absent on installs that have not
  * listed the cache since this key existed: the first read discovers ids from the map and writes it.
+ * A failed discovery leaves the key absent, so a later read can still find the older records.
  */
 internal const val KEY_CACHED_RECORD_IDS = "KEY_CACHED_RECORD_IDS"
+
+/**
+ * Ids stored since the last time [KEY_CACHED_RECORD_IDS] was updated. Short on purpose: a report
+ * appends one id here and does not rewrite the full list. The delivery worker merges it.
+ */
+internal const val KEY_PENDING_RECORD_IDS = "KEY_PENDING_RECORD_IDS"
 
 /** Record ids skipped until an epoch millis, after a batch exhausted its delivery attempts. */
 internal const val KEY_DEFERRED_RECORDS = "KEY_DEFERRED_RECORDS"
