@@ -155,19 +155,32 @@ tasks.register("reportConnectedTestFailures") {
                     return
                 }
                 def text = file.getText("UTF-8")
-                def cases = (text =~ /(?s)<testcase\b([^>]*)>(.*?)<\/testcase>/)
-                cases.each { match ->
-                    def body = match[2]
-                    if (!body.contains("<failure") && !body.contains("<error")) {
+                text.split("<testcase").drop(1).each { chunk ->
+                    def head = chunk.indexOf(">")
+                    if (head < 0) {
                         return
                     }
-                    def name = (match[1] =~ /name="([^"]*)"/)
-                    def classname = (match[1] =~ /classname="([^"]*)"/)
+                    def attrs = chunk.substring(0, head).trim()
+                    if (attrs.endsWith("/")) {
+                        return
+                    }
+                    def rest = chunk.substring(head + 1)
+                    def close = rest.indexOf("</testcase>")
+                    def inner = close >= 0 ? rest.substring(0, close) : rest
+                    if (!inner.contains("<failure") && !inner.contains("<error")) {
+                        return
+                    }
+                    def name = (attrs =~ /name="([^"]*)"/)
+                    def classname = (attrs =~ /classname="([^"]*)"/)
                     def testName = name.find() ? name.group(1) : file.name
                     def testClass = classname.find() ? classname.group(1) : ""
                     printed++
                     logger.lifecycle("ANDROID TEST FAILED ${testClass}#${testName}")
-                    logger.lifecycle(body.trim().take(4000))
+                    def messageAt = inner.indexOf("<failure")
+                    if (messageAt < 0) {
+                        messageAt = inner.indexOf("<error")
+                    }
+                    logger.lifecycle(inner.substring(messageAt).trim().take(2000))
                 }
             }
         }

@@ -81,6 +81,13 @@ internal object Cache {
     private var pendingWrites = 0L
 
     /**
+     * Set when the pending value will not decrypt. The ids it held are then recovered from the
+     * record bodies, because an existing id list would otherwise hide them.
+     */
+    @Volatile
+    private var pendingUnreadable = false
+
+    /**
      * Guards [pendingIds] only. Not held across a commit: [storeEvent] takes it on the caller's
      * thread. The pending key is applied under the lock, so the file rewrite happens after the
      * lock is released.
@@ -409,6 +416,7 @@ internal object Cache {
             pendingIds.clear()
             pendingHydrated = true
             pendingWrites = 0
+            pendingUnreadable = false
         }
         synchronized(indexLock) {
             preferences.edit().clear().commit()
@@ -421,6 +429,7 @@ internal object Cache {
             pendingIds.clear()
             pendingHydrated = true
             pendingWrites = 0
+            pendingUnreadable = false
         }
         recentRecordId = 0
         token = ""
@@ -442,6 +451,12 @@ internal object Cache {
             pendingIds.clear()
             pendingHydrated = false
         }
+    }
+
+    /** Removes one record body and leaves its id listed. */
+    @VisibleForTesting
+    fun eraseRecordBodyForTest(recordId: Long) {
+        preferences.edit().remove(recordKey(recordId)).commit()
     }
 
     /** The id list as stored, or null when discovery has not published one. */
@@ -568,6 +583,7 @@ internal object Cache {
      */
     @Suppress("TooGenericExceptionCaught")
     private fun loadRecordIds(): RecordIds {
+        recoverUnreadablePending()?.let { return it }
         synchronized(indexLock) { readIndexOrNull() }?.let { return RecordIds.Ready(flushPending(it)) }
         val discovered = discoverRecordIds()
         val raced = synchronized(indexLock) { readIndexOrNull() }
@@ -588,6 +604,26 @@ internal object Cache {
         if (included == null) {
             val current = synchronized(indexLock) { readIndexOrNull() } ?: discovered
             return RecordIds.Ready(flushPending(current))
+        }
+        removePending(included)
+        return RecordIds.Ready(visibleIds())
+    }
+
+    /**
+     * When the pending value will not decrypt, rebuild the id list from the record bodies.
+     * Returning the existing list alone would leave every id that had not been merged yet
+     * unsent and uncounted. Null when there is nothing to recover, or the map itself cannot be read.
+     */
+    private fun recoverUnreadablePending(): RecordIds? {
+        snapshotPending()
+        if (!pendingUnreadable) return null
+        val discovered = discoverRecordIds() ?: return null
+        pendingUnreadable = false
+        val included = synchronized(indexLock) {
+            val pendingNow = snapshotPending()
+            val base = readIndexOrNull() ?: emptyList()
+            writeIndex((base + discovered + pendingNow).distinct().sorted())
+            pendingNow
         }
         removePending(included)
         return RecordIds.Ready(visibleIds())
@@ -639,6 +675,7 @@ internal object Cache {
             Log.e(TAG, "Could not read $KEY_PENDING_RECORD_IDS", e)
             pendingIds.clear()
             pendingHydrated = true
+            pendingUnreadable = true
             return pendingWrites
         }
         addPendingTokens(raw)

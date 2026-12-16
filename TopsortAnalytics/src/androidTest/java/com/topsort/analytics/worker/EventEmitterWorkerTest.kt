@@ -348,13 +348,12 @@ class EventEmitterWorkerTest {
     }
 
     @Test
-    fun a_report_survives_an_unreadable_pending_id_list() {
+    fun an_unreadable_pending_list_does_not_hide_unmerged_records() {
         val click = Cache.storeClick(getTestClickEvent())
         assertThat(Cache.cachedRecordIds()).containsExactly(click)
+        Cache.storeImpression(getTestImpressionEvent())
         Cache.resetPendingHydrationForTest()
         Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
-
-        Cache.storeImpression(getTestImpressionEvent())
 
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(mockService.sent).hasSize(2)
@@ -388,7 +387,7 @@ class EventEmitterWorkerTest {
     fun a_listed_id_with_no_body_is_not_reported_as_discarded() {
         val id = Cache.storeClick(getTestClickEvent())
         assertThat(Cache.cachedRecordIds()).containsExactly(id)
-        EventPipelineHarness.eraseRecordBody(id)
+        Cache.eraseRecordBodyForTest(id)
 
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(mockService.sent).isEmpty()
