@@ -305,13 +305,14 @@ class EventEmitterWorkerTest {
         Cache.failEnumerationForTest = true
         Cache.storeClick(getTestClickEvent())
 
-        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
-        assertThat(mockService.sent).hasSize(1)
-        assertThat(mockService.sent.single().has("clicks")).isTrue()
-        assertThat(Cache.persistedRecordIndexForTest()).isNull()
-
+        // The worker reads again after the click goes out. Discovery works on that pass, so the
+        // record that was already on disk goes out in the same run. A list published by the
+        // failed read would hide it, and this run would send only the click.
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
         assertThat(mockService.sent).hasSize(2)
+        assertThat(mockService.sent[0].has("clicks")).isTrue()
+        assertThat(mockService.sent[0].has("impressions")).isFalse()
+        assertThat(mockService.sent[1].has("impressions")).isTrue()
         assertThat(Cache.cachedRecordIds()).isEmpty()
     }
 
