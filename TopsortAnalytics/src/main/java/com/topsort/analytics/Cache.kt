@@ -82,7 +82,9 @@ internal object Cache {
 
     /**
      * Set when the pending value will not decrypt. The ids it held are then recovered from the
-     * record bodies, because an existing id list would otherwise hide them.
+     * record bodies, because an existing id list would otherwise hide them. The list is also
+     * removed in the same editor that replaces the value, so a process death before that
+     * recovery still leaves the next launch with nothing to trust but the record bodies.
      */
     @Volatile
     private var pendingUnreadable = false
@@ -444,12 +446,16 @@ internal object Cache {
         migrateFromPlaintextPreferences(applicationContext)
     }
 
-    /** The next pending read loads the key again. Tests use it to simulate a new process. */
+    /**
+     * The next pending read loads the key again, and the in-memory recovery flag is cleared.
+     * Tests use it to simulate a new process.
+     */
     @VisibleForTesting
     fun resetPendingHydrationForTest() {
         synchronized(pendingLock) {
             pendingIds.clear()
             pendingHydrated = false
+            pendingUnreadable = false
         }
     }
 
@@ -618,10 +624,10 @@ internal object Cache {
         snapshotPending()
         if (!pendingUnreadable) return null
         val discovered = discoverRecordIds() ?: return null
-        pendingUnreadable = false
         val included = synchronized(indexLock) {
             val pendingNow = snapshotPending()
             val base = readIndexOrNull() ?: emptyList()
+            pendingUnreadable = false
             writeIndex((base + discovered + pendingNow).distinct().sorted())
             pendingNow
         }
@@ -703,7 +709,12 @@ internal object Cache {
     private fun dropUnreadPending(writesAtFailure: Long) {
         val editor = synchronized(pendingLock) {
             if (pendingWrites != writesAtFailure) return
-            preferences.edit().remove(KEY_PENDING_RECORD_IDS)
+            // Deleting the corrupt value destroys the only record of ids that were not on the
+            // list yet. Drop the list in the same commit, or a process death before recovery
+            // leaves the next launch trusting a list that never had them.
+            preferences.edit()
+                .remove(KEY_PENDING_RECORD_IDS)
+                .remove(KEY_CACHED_RECORD_IDS)
         }
         try {
             editor.commit()
@@ -722,10 +733,14 @@ internal object Cache {
     /** Appends [recordId] and applies [editor], which also carries the record body. */
     private fun appendPending(recordId: Long, editor: SharedPreferences.Editor) {
         synchronized(pendingLock) {
-            hydratePendingLocked()
+            val unreadable = hydratePendingLocked() != null
             pendingIds.add(recordId)
             pendingWrites++
             editor.putString(KEY_PENDING_RECORD_IDS, pendingIds.joinToString(","))
+            // This apply replaces the corrupt value with a readable one. The ids it held are
+            // not in the new buffer. Drop the id list here, or a process death before delivery
+            // leaves the next launch trusting a list that never had them.
+            if (unreadable) editor.remove(KEY_CACHED_RECORD_IDS)
             editor.apply()
         }
     }

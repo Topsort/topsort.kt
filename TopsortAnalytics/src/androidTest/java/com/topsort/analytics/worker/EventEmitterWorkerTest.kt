@@ -356,7 +356,30 @@ class EventEmitterWorkerTest {
         Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
 
         assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
-        assertThat(mockService.sent).hasSize(2)
+        assertThat(sentEventCount("clicks")).isEqualTo(1)
+        assertThat(sentEventCount("impressions")).isEqualTo(1)
+        assertThat(discards).isEmpty()
+        assertThat(Cache.cachedRecordIds()).isEmpty()
+    }
+
+    @Test
+    fun an_unreadable_pending_list_is_recovered_after_the_process_dies() {
+        val click = Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.cachedRecordIds()).containsExactly(click)
+        Cache.storeImpression(getTestImpressionEvent())
+        Cache.resetPendingHydrationForTest()
+        Cache.unreadableMetadataKeysForTest += KEY_PENDING_RECORD_IDS
+
+        // The report that first reads the corrupt value replaces it. The process then dies
+        // before delivery, which drops the in-memory recovery flag. The id list has to be gone
+        // already, or the next launch trusts it and the impression stays unsent.
+        Cache.storeClick(getTestClickEvent())
+        assertThat(Cache.persistedRecordIndexForTest()).isNull()
+        Cache.resetPendingHydrationForTest()
+
+        assertThat(buildWorker().doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(sentEventCount("clicks")).isEqualTo(2)
+        assertThat(sentEventCount("impressions")).isEqualTo(1)
         assertThat(discards).isEmpty()
         assertThat(Cache.cachedRecordIds()).isEmpty()
     }
@@ -540,6 +563,10 @@ class EventEmitterWorkerTest {
     }
 
     // ==================== Helper methods ====================
+
+    private fun sentEventCount(key: String): Int = mockService.sent.sumOf { body ->
+        if (body.has(key)) body.getJSONArray(key).length() else 0
+    }
 
     private fun sentImpressionIds(): List<String> = mockService.sent.flatMap { body ->
         val array = body.getJSONArray("impressions")
