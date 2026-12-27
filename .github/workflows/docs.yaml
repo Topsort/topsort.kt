@@ -61,7 +61,7 @@ jobs:
           curl -fsSL https://topsort.github.io/topsort.kt/coverage.json -o coverage/previous.json || true
           python3 .github/scripts/coverage_badge.py coverage/jacocoMergedReport.xml TopsortAnalytics/build/dokka/html/coverage.json coverage/previous.json
 
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf  # v5.0.1
         with:
           path: TopsortAnalytics/build/dokka/html/
 
